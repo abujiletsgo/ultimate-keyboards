@@ -8,7 +8,7 @@
  * itself is never changed from here except by the experimental lighting
  * controls.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { tail } from '@/lib/paths'
 import { mkdir, writeTextFile } from '@tauri-apps/plugin-fs'
 import { documentDir, join } from '@tauri-apps/api/path'
@@ -92,6 +92,15 @@ function DeviceCard({ device, id, onAdd }: { device: UsbKeyboard; id: Identifica
 
   useEffect(() => () => { read?.hid?.close().catch(() => {}) }, [read])
 
+  // A read takes seconds. A card that is gone when it ends can no longer hold the open
+  // keyboard, and nothing else would ever close it: the handle stayed open until the app quit.
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const keep = (result: ReadResult) => {
+    if (mounted.current) setRead(result)
+    else result.hid?.close().catch(() => {})
+  }
+
   const doRead = async () => {
     setBusy(true); setError(null)
     try {
@@ -113,7 +122,7 @@ function DeviceCard({ device, id, onAdd }: { device: UsbKeyboard; id: Identifica
             const r = await vial.readVial(h, { fallbackName: device.product ?? undefined })
             const snap = await snapshotDevice({ kind: 'vial', handle: h, definition: r.definition })
             const backupPath = await saveBackup(r.name, snap)
-            setRead({
+            keep({
               name: r.name, firmware: 'qmk', backupPath, hid: h, lighting: r.lighting, qmkKeyboard: id.qmkKeyboards?.[0],
               link: { protocol: 'vial', vid: device.vid, pid: device.pid, serial: device.serial ?? undefined, definition: r.definition },
               layout: r.keymap.definitionLayout.layout,
@@ -125,7 +134,7 @@ function DeviceCard({ device, id, onAdd }: { device: UsbKeyboard; id: Identifica
             const snap = await snapshotDevice({ kind: 'via', handle: h, definition: id.viaDefinition })
             const backupPath = await saveBackup(id.name, snap)
             const menus = JSON.stringify(id.viaDefinition.menus ?? [])
-            setRead({
+            keep({
               name: id.name, firmware: 'qmk', backupPath, hid: h, qmkKeyboard: id.qmkKeyboards?.[0],
               link: { protocol: 'via', vid: device.vid, pid: device.pid, serial: device.serial ?? undefined, definition: id.viaDefinition },
               lighting: menus.includes('rgb_matrix') ? 'rgb_matrix' : menus.includes('rgblight') ? 'rgblight' : menus.includes('backlight') ? 'backlight' : 'none',

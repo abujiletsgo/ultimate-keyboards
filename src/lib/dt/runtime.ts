@@ -68,6 +68,24 @@ export function parseDevicetree(source: string): Tree {
   return parser.parse(source)
 }
 
+/**
+ * Parse `source`, hand the tree to `use`, and free it afterwards.
+ *
+ * A tree lives in the parser's WASM memory, where the garbage collector cannot see how much
+ * it holds: left to the collector, trees pile up between collections, and that memory only
+ * ever grows. Every edit in the keymap editor parses the file again, so the trees are freed
+ * here, at once. Nothing taken from the tree (its nodes included) may be used after `use`
+ * returns: copy positions and text out instead.
+ */
+export function withDevicetree<T>(source: string, use: (tree: Tree) => T): T {
+  const tree = parseDevicetree(source)
+  try {
+    return use(tree)
+  } finally {
+    tree?.delete()
+  }
+}
+
 /** Named children only, in order. */
 export function namedChildren(n: SyntaxNode): SyntaxNode[] {
   const out: SyntaxNode[] = []

@@ -8,7 +8,7 @@
  * so any property the editor does not understand survives untouched.
  */
 import { keepEol, toLf } from '../lineEndings'
-import { namedChildren, parseDevicetree, type SyntaxNode } from './runtime'
+import { namedChildren, withDevicetree, type SyntaxNode } from './runtime'
 
 export interface DtProp {
   name: string
@@ -92,8 +92,10 @@ function indentBefore(source: string, index: number): string {
 
 export function parseBehaviors(input: string): BehaviorsDoc {
   const source = toLf(input)
-  const tree = parseDevicetree(source)
-  const root = tree.rootNode
+  return withDevicetree(source, tree => readBehaviors(source, tree.rootNode))
+}
+
+function readBehaviors(source: string, root: SyntaxNode): BehaviorsDoc {
   const out: ZmkBehavior[] = []
   let behaviorsClose: number | null = null, macrosClose: number | null = null, rootClose: number | null = null
 

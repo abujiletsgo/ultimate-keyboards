@@ -6,6 +6,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Pencil, Trash2, Plus } from "lucide-react";
 import { useRegistryStore } from "@/stores/registryStore";
 import { IS_TAURI } from "@/lib/io";
+import { untilStopped } from "@/lib/untilStopped";
 import { CATALOGUE, catalogueLabel } from "@/lib/layout/catalogue";
 import { parseInfoJsonLayouts, parseKle, type PhysicalLayout } from "@/lib/layout";
 import { readText } from "@/lib/io";
@@ -276,12 +277,9 @@ function BuiltInKeyboardField() {
 
   useEffect(() => {
     if (!IS_TAURI) return;
-    let unlisten: (() => void) | undefined;
     invoke<boolean>("is_builtin_keyboard_disabled").then(setDisabled).catch(() => {});
-    listen<boolean>("builtin-keyboard-changed", (e) => setDisabled(e.payload))
-      .then((un) => { unlisten = un; })
-      .catch(() => {});
-    return () => unlisten?.();
+    // The subscription arrives later: a field that is gone by then must still drop it.
+    return untilStopped(() => listen<boolean>("builtin-keyboard-changed", (e) => setDisabled(e.payload)));
   }, []);
 
   async function toggle(next: boolean) {

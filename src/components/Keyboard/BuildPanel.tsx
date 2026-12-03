@@ -4,7 +4,7 @@
  * download it into firmware/<sha>/ (lib/buildFlow). Flash only offers that
  * folder, and only while nothing on screen differs from the built commit.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { basename } from '@/lib/paths'
 import { invoke } from '@tauri-apps/api/core'
 import { RefreshCw, Hammer, Zap, ExternalLink } from 'lucide-react'
@@ -13,6 +13,7 @@ import { useToast } from '@/components/ui'
 import { openGithub } from '@/lib/openUrl'
 import { isAnyDirty, onDirtyChange, saveAllDirty } from '@/lib/dirty'
 import { buildShownConfig, changedEditedFiles, type BuildStep, type Run } from '@/lib/buildFlow'
+import { buildJob, clearBuildError, onBuildJobChange, runBuildJob } from '@/lib/buildJobs'
 import type { KeyboardDef } from '@/lib/registry/types'
 import SleepSetting from './SleepSetting'
 import { viewCache } from '@/lib/viewCache'
@@ -45,7 +46,11 @@ export default function BuildPanel({ keyboard }: { keyboard: KeyboardDef }) {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [flashing, setFlashing] = useState<string | null>(null)
-  const [step, setStep] = useState<BuildStep | null>(null)
+  // The build belongs to the repo, not to this tab: it is still running, or has failed, when
+  // the tab is opened again (lib/buildJobs).
+  const job = useSyncExternalStore(onBuildJobChange, () => buildJob(repo ?? ''))
+  const building = job.running
+  const step = job.step
   const [unsaved, setUnsaved] = useState(isAnyDirty())
   const [reloads, setReloads] = useState(0)
 
@@ -77,6 +82,13 @@ export default function BuildPanel({ keyboard }: { keyboard: KeyboardDef }) {
 
   useEffect(() => { refresh() }, [refresh])
 
+  // Read the repo again when a build ends: also one that began before this tab was reopened.
+  const wasBuilding = useRef(building)
+  useEffect(() => {
+    if (wasBuilding.current && !building) refresh()
+    wasBuilding.current = building
+  }, [building, refresh])
+
   if (!IS_TAURI) return <div className="panel-inset" style={{ padding: 14, fontSize: 12, color: 'var(--text-secondary)' }}>Building and flashing need the desktop app.</div>
   if (!repo) return <div className="panel-inset" style={{ padding: 14, fontSize: 12, color: 'var(--text-secondary)' }}>This ZMK keyboard has no config folder, so there is nothing to build. Open Settings › Keyboards › Edit › Files and choose its zmk-config folder.</div>
 
@@ -85,22 +97,22 @@ export default function BuildPanel({ keyboard }: { keyboard: KeyboardDef }) {
   const ghReady = !!gh?.available && !!gh.logged_in && !!status?.github
 
   const build = async () => {
-    if (!status) return
-    setBusy('build'); setError(null)
+    if (!status || building) return
+    setError(null)
     try {
-      const { files } = await buildShownConfig(keyboard, {
+      const { files } = await runBuildJob(repo, onStep => buildShownConfig(keyboard, {
         saveAll: saveAllDirty,
         commitPush: (paths, message) => invoke<string>('git_commit_push', { repo, paths, message }),
         runsForCommit: async sha => JSON.parse(await invoke<string>('gh_run_list', { repo, branch: status.branch, limit: 5, commit: sha })) as Run[],
         download: (run, sha) => invoke<string[]>('gh_run_download', { repo, runId: run.databaseId, sha }),
         sleep: ms => new Promise(r => setTimeout(r, ms)),
         now: () => Date.now(),
-      }, setStep)
+      }, onStep))
       toast.success(`Firmware ready: ${files.length} file${files.length === 1 ? '' : 's'}`)
-    } catch (e) {
-      setError(String(e instanceof Error ? e.message : e)); setStep(null)
-    } finally {
-      setBusy(null); refresh()
+    } catch {
+      // The job keeps the reason, for whichever Build tab is showing when the build fails.
+      // (The refresh that follows a build used to clear it in the same breath, so a failed
+      // build said nothing at all.)
     }
   }
 
@@ -122,26 +134,26 @@ export default function BuildPanel({ keyboard }: { keyboard: KeyboardDef }) {
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Build</h3>
         <span style={{ flex: 1 }} />
-        <button className="btn btn-secondary btn-sm" onClick={refresh} disabled={busy !== null}><RefreshCw size={13} /> {busy === 'refresh' ? 'Refreshing…' : 'Refresh'}</button>
+        <button className="btn btn-secondary btn-sm" onClick={() => { clearBuildError(repo); refresh() }} disabled={busy !== null || building}><RefreshCw size={13} /> {busy === 'refresh' ? 'Refreshing…' : 'Refresh'}</button>
       </div>
-      {error && <div className="panel-inset error-panel" role="alert">{error}</div>}
+      {(error ?? job.error) && <div className="panel-inset error-panel" role="alert">{error ?? job.error}</div>}
 
       {/* Build what is on screen, then flash it */}
       <section className="glass" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <div style={{ flex: 1, fontSize: 12 }}>
             {!status ? <div className="skeleton" style={{ height: 16 }} />
-              : busy === 'build' && step ? <span role="status">{stepText(step)}</span>
+              : building && step ? <span role="status">{stepText(step)}</span>
               : notBuilt ? <span style={{ color: 'var(--warning)' }}>The config on screen has changes that are not built yet.</span>
               : firmware.length > 0 ? <span style={{ color: 'var(--success)' }}>Firmware matches the config on screen (commit <span className="mono">{head7}</span>).</span>
               : <span>No firmware for the config on screen yet.</span>}
           </div>
-          <button className="btn btn-primary btn-sm" onClick={build} disabled={!status || !ghReady || busy !== null || flashing !== null}
+          <button className="btn btn-primary btn-sm" onClick={build} disabled={!status || !ghReady || busy !== null || building || flashing !== null}
             title={ghReady ? 'Save, commit and push the keymap, then download its GitHub build' : 'Needs the gh CLI, a gh login and a GitHub origin'}>
-            <Hammer size={12} /> {busy === 'build' ? 'Building…' : 'Build'}
+            <Hammer size={12} /> {building ? 'Building…' : 'Build'}
           </button>
         </div>
-        {notBuilt && busy !== 'build' && status && (
+        {notBuilt && !building && status && (
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             Build saves, commits {pending.length > 0 ? pending.join(', ') : 'the keymap'} and pushes branch <strong>{status.branch}</strong>; other files stay uncommitted.
           </div>
@@ -149,7 +161,7 @@ export default function BuildPanel({ keyboard }: { keyboard: KeyboardDef }) {
         {!notBuilt && firmware.map(f => (
           <div key={f} className="panel-inset" style={{ padding: '8px 10px', display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
             <span className="mono" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={f}>{basename(f)}</span>
-            <button className="btn btn-primary btn-sm" disabled={flashing !== null || busy !== null} onClick={() => flash(f)} title={firmware.length > 1 ? `Double-tap reset on the half ${basename(f)} is for, then click` : 'Double-tap reset on the keyboard, then click'}>
+            <button className="btn btn-primary btn-sm" disabled={flashing !== null || busy !== null || building} onClick={() => flash(f)} title={firmware.length > 1 ? `Double-tap reset on the half ${basename(f)} is for, then click` : 'Double-tap reset on the keyboard, then click'}>
               <Zap size={12} /> {flashing === f ? 'Waiting for bootloader…' : 'Flash'}
             </button>
           </div>

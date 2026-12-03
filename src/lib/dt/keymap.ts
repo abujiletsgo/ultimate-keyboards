@@ -6,7 +6,7 @@
  * byte-for-byte. Edits are applied right-to-left so earlier spans stay valid.
  */
 import { keepEol, toLf } from '../lineEndings'
-import { namedChildren, parseDevicetree, syntaxErrorLines, type SyntaxNode, type Tree } from './runtime'
+import { namedChildren, syntaxErrorLines, withDevicetree, type SyntaxNode, type Tree } from './runtime'
 
 // ── model ────────────────────────────────────────────────────────────────────
 
@@ -55,12 +55,16 @@ interface ComboSpans {
   indent: string
 }
 
+/** Where a node sits in the source: the part of it that outlives its tree. */
+interface NodeSpan { startIndex: number; endIndex: number }
+
 interface Parsed {
-  tree: Tree
-  keymapNode: SyntaxNode | null
+  keymapNode: NodeSpan | null
   layers: (ZMKLayer & { spans: LayerSpans })[]
-  combosNode: SyntaxNode | null
+  combosNode: NodeSpan | null
   combos: (ZMKCombo & { spans: ComboSpans })[]
+  /** 1-based lines with syntax errors; empty unless asked for */
+  syntaxErrors: number[]
 }
 
 // ── CST helpers ──────────────────────────────────────────────────────────────
@@ -174,8 +178,12 @@ function removalSpan(source: string, n: SyntaxNode): Span {
 
 // ── parse ────────────────────────────────────────────────────────────────────
 
-function parseFull(source: string): Parsed {
-  const tree = parseDevicetree(source)
+/** Everything the model and the edits need, as plain data: the tree is freed before this returns. */
+function parseFull(source: string, withSyntaxErrors = false): Parsed {
+  return withDevicetree(source, tree => readTree(source, tree, withSyntaxErrors))
+}
+
+function readTree(source: string, tree: Tree, withSyntaxErrors: boolean): Parsed {
   const root = tree.rootNode
   const keymapNode = findNodeByName(root, 'keymap', 'zmk,keymap') ?? findNodeByName(root, 'keymap')
   const combosNode = findNodeByName(root, 'combos', 'zmk,combos') ?? findNodeByName(root, 'combos')
@@ -238,16 +246,17 @@ function parseFull(source: string): Parsed {
       })
     }
   }
-  return { tree, keymapNode, layers, combosNode, combos }
+  const at = (n: SyntaxNode | null): NodeSpan | null => (n ? { startIndex: n.startIndex, endIndex: n.endIndex } : null)
+  return { keymapNode: at(keymapNode), layers, combosNode: at(combosNode), combos, syntaxErrors: withSyntaxErrors ? syntaxErrorLines(tree) : [] }
 }
 
 export function parseKeymapText(source: string): ZMKKeymap {
-  const p = parseFull(toLf(source))
+  const p = parseFull(toLf(source), true)
   return {
     layers: p.layers.map(({ spans: _s, ...l }) => l),
     combos: p.combos.map(({ spans: _s, ...c }) => c),
     rawSource: source,
-    syntaxErrors: syntaxErrorLines(p.tree),
+    syntaxErrors: p.syntaxErrors,
   }
 }
 
