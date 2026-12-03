@@ -56,6 +56,16 @@ export function runForCommit(runs: Run[], sha: string): Run | null {
   return mine[0] ?? null
 }
 
+/** How a run that ended without success reads in a sentence (GitHub's word for it is a noun: "failure"). */
+export function endedHow(conclusion: string | null): string {
+  switch (conclusion) {
+    case 'cancelled': return 'was cancelled'
+    case 'timed_out': return 'timed out'
+    case 'skipped': return 'was skipped'
+    default: return 'failed'
+  }
+}
+
 export const POLL_MS = 10_000
 /** A run must appear within this long after the push. */
 export const APPEAR_TIMEOUT_MS = 3 * 60_000
@@ -80,7 +90,7 @@ export async function buildShownConfig(kb: KeyboardDef, deps: BuildDeps, onStep:
     if (waited > FINISH_TIMEOUT_MS) throw new Error(`The build for ${sha.slice(0, 7)} is still ${run?.status ?? 'queued'} after 30 minutes.`)
     await deps.sleep(POLL_MS)
   }
-  if (run.conclusion !== 'success') throw new Error(`The build for ${sha.slice(0, 7)} ${run.conclusion ?? 'failed'}. Open the run on GitHub for the error.`)
+  if (run.conclusion !== 'success') throw new Error(`The build for ${sha.slice(0, 7)} ${endedHow(run.conclusion)}. Open the run on GitHub for the error.`)
 
   onStep({ kind: 'downloading', sha, run })
   const files = await deps.download(run, sha)

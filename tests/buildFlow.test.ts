@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { buildShownConfig, changedEditedFiles, editedPaths, runForCommit, type BuildDeps, type BuildStep, type Run } from '../src/lib/buildFlow'
+import { buildShownConfig, changedEditedFiles, editedPaths, endedHow, runForCommit, type BuildDeps, type BuildStep, type Run } from '../src/lib/buildFlow'
 import type { KeyboardDef } from '../src/lib/registry/types'
 
 const SHA = 'caffea1'.padEnd(40, '0')
@@ -46,8 +46,14 @@ describe('build flow', () => {
 
   test('a failed run is reported, not downloaded', async () => {
     const { d, calls } = deps([[run(SHA, 'completed', 'failure')]])
-    await expect(buildShownConfig(kb, d, () => {})).rejects.toThrow('failure')
+    await expect(buildShownConfig(kb, d, () => {})).rejects.toThrow('The build for caffea1 failed. Open the run on GitHub for the error.')
     expect(calls.some(c => c.startsWith('download'))).toBe(false)
+  })
+
+  // GitHub's words for how a run ended are nouns; the sentence on screen said "The build for caffea1 failure."
+  test('how a run ended reads as a sentence', () => {
+    expect(['failure', 'cancelled', 'timed_out', 'skipped', 'startup_failure', null].map(endedHow))
+      .toEqual(['failed', 'was cancelled', 'timed out', 'was skipped', 'failed', 'failed'])
   })
 
   test('runForCommit picks the newest run of that sha only', () => {
