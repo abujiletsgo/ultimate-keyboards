@@ -40,6 +40,9 @@ static CFRunLoopRef loop = nullptr;
 static io_connect_t power_root = IO_OBJECT_NULL;
 static IONotificationPortRef power_port = nullptr;
 static io_object_t power_notifier = IO_OBJECT_NULL;
+static std::atomic<CFRunLoopRef> wake_loop{nullptr};
+static std::atomic<CFRunLoopSourceRef> wake_source{nullptr};
+static std::atomic<bool> wake_test_ran{false};
 static uint64_t monotonic_ms(uint64_t ticks) {
   static const auto timebase = [] { mach_timebase_info_data_t info{}; mach_timebase_info(&info); return info; }();
   return static_cast<uint64_t>((static_cast<__uint128_t>(ticks) * timebase.numer) / (static_cast<uint64_t>(timebase.denom) * 1000000));
@@ -378,6 +381,29 @@ const char* uk_devices_json() {
   return result.c_str();
 }
 uint64_t uk_now_ms() { return monotonic_ms(mach_absolute_time()); }
+// The pump waits for input in the run loop. One always-installed source lets another thread (an
+// IPC client, the pqrs dispatcher) end that wait at once, so the wait itself can be long: an idle
+// capture then costs a few wakeups a second instead of hundreds. Call on the thread that pumps.
+void uk_wake_init() {
+  if (wake_source.load()) return;
+  CFRunLoopSourceContext context{};
+  context.perform = [](void*) {};
+  auto source = CFRunLoopSourceCreate(nullptr, 0, &context);
+  if (!source) return;
+  auto current = CFRunLoopGetCurrent();
+  CFRetain(current);
+  CFRunLoopAddSource(current, source, kCFRunLoopDefaultMode);
+  wake_loop = current; wake_source = source;
+}
+void uk_wake() {
+  auto source = wake_source.load(); auto target = wake_loop.load();
+  if (!source || !target) return;
+  CFRunLoopSourceSignal(source);
+  CFRunLoopWakeUp(target);
+}
+// Driver-state callbacks arrive on the pqrs dispatcher thread, repeatedly and mostly unchanged.
+// Only a change needs the capture loop's attention.
+static void set_flag(std::atomic<bool>& flag, bool value) { if (flag.exchange(value) != value) uk_wake(); }
 bool uk_permission() { return permission(); }
 bool uk_request_permission() { return geteuid() != 0 && IOHIDRequestAccess(kIOHIDRequestTypeListenEvent); }
 uint32_t uk_console_uid() {
@@ -434,14 +460,14 @@ bool uk_begin() {
   pqrs::dispatcher::extra::initialize_shared_dispatcher();
   client = std::make_unique<svc::client>();
   client->connected.connect([c = client.get()] { connected = true; svc::virtual_hid_keyboard_parameters p; c->async_virtual_hid_keyboard_initialize(p); });
-  client->closed.connect([] { connected = false; ready = false; fault = true; });
-  client->connect_failed.connect([](auto&&) { fault = true; });
-  client->error_occurred.connect([](auto&&) { fault = true; });
-  client->warning_reported.connect([](auto&&) { fault = true; });
-  client->driver_activated.connect([](bool v) { activated = v; });
-  client->driver_connected.connect([](bool v) { driver = v; });
-  client->driver_version_mismatched.connect([](bool v) { mismatch = v; });
-  client->virtual_hid_keyboard_ready.connect([](bool v) { ready = v; });
+  client->closed.connect([] { connected = false; ready = false; set_flag(fault, true); });
+  client->connect_failed.connect([](auto&&) { set_flag(fault, true); });
+  client->error_occurred.connect([](auto&&) { set_flag(fault, true); });
+  client->warning_reported.connect([](auto&&) { set_flag(fault, true); });
+  client->driver_activated.connect([](bool v) { set_flag(activated, v); });
+  client->driver_connected.connect([](bool v) { set_flag(driver, v); });
+  client->driver_version_mismatched.connect([](bool v) { set_flag(mismatch, v); });
+  client->virtual_hid_keyboard_ready.connect([](bool v) { set_flag(ready, v); });
   client->async_start();
   return true;
 }
@@ -451,9 +477,65 @@ static CFRunLoopRunResult pump_mode(CFStringRef mode, uint64_t wait_ms) {
   return CFRunLoopRunInMode(mode, static_cast<double>(wait_ms) / 1000.0, true);
 }
 void uk_pump(uint64_t wait_ms) {
-  auto result = pump_mode(kCFRunLoopDefaultMode, std::min<uint64_t>(wait_ms, 3));
-  // An active capture must retain its HID/power sources. Never spin if that invariant fails.
+  uk_wake_init();
+  // The caller chooses the wait; this cap only keeps a bad argument inside its 2 s stall window.
+  auto result = pump_mode(kCFRunLoopDefaultMode, std::min<uint64_t>(wait_ms, 1000));
+  // Neither result is expected: the wake source keeps the mode populated and nothing stops this
+  // loop. Either one means the wait returned at once and the caller would spin, so capture ends
+  // instead. This is not what notices a lost keyboard: that reports itself through `removed`.
   if (result == kCFRunLoopRunFinished || result == kCFRunLoopRunStopped) fault = true;
+}
+static bool wake_self_test() {
+  // The real wake path on this thread's run loop: a wake raised before the wait is not lost,
+  // and a wake from another thread ends a long wait early.
+  uk_wake_init();
+  // Bound to another thread's loop (several tests in one process): there is nothing to pump
+  // here. `uk_wake_self_test_ran` lets the --self-test run insist that it was not skipped.
+  if (wake_loop.load() != CFRunLoopGetCurrent()) return true;
+  auto elapsed_ms = [](uint64_t since) { return monotonic_ms(mach_absolute_time() - since); };
+  uk_wake();
+  auto start = mach_absolute_time();
+  if (pump_mode(kCFRunLoopDefaultMode, 2000) != kCFRunLoopRunHandledSource || elapsed_ms(start) > 500) return false;
+  std::thread waker([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); uk_wake(); });
+  start = mach_absolute_time();
+  auto woke = pump_mode(kCFRunLoopDefaultMode, 2000);
+  auto waited = elapsed_ms(start);
+  waker.join();
+  auto passed = woke == kCFRunLoopRunHandledSource && waited < 500;
+  if (passed) wake_test_ran = true;
+  return passed;
+}
+static bool port_self_test() {
+  // Key events reach the run loop through a mach-port source (an IOHID queue). A message on
+  // such a source must end a long wait at once, as the version-0 sources of the other tests do.
+  const auto mode = CFSTR("com.ultimatekeyboards.remapper.port-test");
+  bool handled = false;
+  CFMachPortContext context{};
+  context.info = &handled;
+  auto port = CFMachPortCreate(nullptr, [](CFMachPortRef, void*, CFIndex, void* info) { *static_cast<bool*>(info) = true; }, &context, nullptr);
+  if (!port) return false;
+  auto source = CFMachPortCreateRunLoopSource(nullptr, port, 0);
+  if (!source) { CFMachPortInvalidate(port); CFRelease(port); return false; }
+  auto test_loop = CFRunLoopGetCurrent();
+  CFRunLoopAddSource(test_loop, source, mode);
+  auto name = CFMachPortGetPort(port);
+  std::thread sender([name] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    mach_msg_header_t message{};
+    message.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND_ONCE, 0);
+    message.msgh_size = sizeof(message);
+    message.msgh_remote_port = name;
+    mach_msg(&message, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(message), 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+  });
+  auto start = mach_absolute_time();
+  auto result = pump_mode(mode, 2000);
+  auto took = monotonic_ms(mach_absolute_time() - start);
+  sender.join();
+  CFRunLoopRemoveSource(test_loop, source, mode);
+  CFRelease(source);
+  CFMachPortInvalidate(port);
+  CFRelease(port);
+  return result == kCFRunLoopRunHandledSource && handled && took < 500;
 }
 static bool pump_self_test() {
   // An isolated source proves wake-on-event and bounded idle waiting, without HID/driver access.
@@ -526,8 +608,9 @@ void uk_end() {
   if (client) { client.reset(); pqrs::dispatcher::extra::terminate_shared_dispatcher(); }
   connected = activated = driver = ready = fault = false; mismatch = true;
 }
+bool uk_wake_self_test_ran() { return wake_test_ran; }
 bool uk_bridge_self_test() {
-  if (!policy_self_test() || !pump_self_test()) return false;
+  if (!policy_self_test() || !pump_self_test() || !port_self_test() || !wake_self_test()) return false;
   static_assert(sizeof(report::keyboard_input) == 67);
   static_assert(sizeof(report::consumer_input) == 65);
   static_assert(sizeof(report::apple_vendor_keyboard_input) == 65);

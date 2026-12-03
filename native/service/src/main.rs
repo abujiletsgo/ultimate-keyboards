@@ -25,8 +25,13 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 const LEASE: Duration = Duration::from_secs(15);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const WATCH_HOLD: Duration = Duration::from_millis(1200);
-const MAX_EVENT_WAIT_MS: u64 = 3;
-// Bound IPC/safety latency while waking immediately on input or an engine deadline.
+// Longest wait with nothing due. Input ends the wait through its HID sources and IPC through
+// `uk_wake`, so this only bounds how late the lease, console-session and quit checks run.
+const MAX_EVENT_WAIT_MS: u64 = 250;
+// With remapping off there is nothing to pump: the loop sleeps on the IPC queue, and this
+// bounds how late it notices SIGTERM.
+const IDLE_WAIT: Duration = Duration::from_millis(500);
+// Wake at the next engine deadline; otherwise wait for input or IPC, up to the safety bound.
 fn event_wait_ms(now_ms: u64, deadline_ms: Option<u64>) -> u64 {
     deadline_ms.map_or(MAX_EVENT_WAIT_MS, |deadline| {
         deadline.saturating_sub(now_ms).min(MAX_EVENT_WAIT_MS)
@@ -62,11 +67,14 @@ mod native {
         pub fn uk_ready() -> bool;
         pub fn uk_fault() -> bool;
         pub fn uk_pump(wait_ms: u64);
+        pub fn uk_wake_init();
+        pub fn uk_wake();
         pub fn uk_capture() -> i32;
         pub fn uk_event(event: *mut RawEvent) -> bool;
         pub fn uk_post(page: u16, usage: u16, down: bool) -> bool;
         pub fn uk_end();
         pub fn uk_bridge_self_test() -> bool;
+        pub fn uk_wake_self_test_ran() -> bool;
     }
 }
 #[cfg(not(target_os = "macos"))]
@@ -106,6 +114,8 @@ mod native {
         true
     }
     pub unsafe fn uk_pump(_: u64) {}
+    pub unsafe fn uk_wake_init() {}
+    pub unsafe fn uk_wake() {}
     pub unsafe fn uk_capture() -> i32 {
         -1
     }
@@ -117,6 +127,9 @@ mod native {
     }
     pub unsafe fn uk_end() {}
     pub unsafe fn uk_bridge_self_test() -> bool {
+        true
+    }
+    pub unsafe fn uk_wake_self_test_ran() -> bool {
         true
     }
 }
@@ -232,19 +245,38 @@ fn signed_peer(stream: &UnixStream) -> bool {
 fn authenticated_session_matches(signed: bool, before: u32, after: u32) -> bool {
     signed && before != 0 && before != u32::MAX && before == after
 }
+/// One of the 16 client slots. Dropping it returns the slot, so a client thread that never
+/// starts or that unwinds cannot use one up for good.
+struct ClientSlot(Arc<AtomicUsize>);
+impl ClientSlot {
+    fn claim(count: &Arc<AtomicUsize>) -> Option<Self> {
+        if count.fetch_add(1, Ordering::SeqCst) >= 16 {
+            count.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(count.clone()))
+    }
+}
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 fn serve(listener: UnixListener, tx: SyncSender<Work>, synthetic: bool) {
     let count = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
+            // accept() keeps failing for as long as descriptors are exhausted: never spin on it.
+            thread::sleep(Duration::from_millis(50));
             continue;
         };
-        if count.load(Ordering::SeqCst) >= 16 {
+        let Some(slot) = ClientSlot::claim(&count) else {
             continue;
-        }
-        count.fetch_add(1, Ordering::SeqCst);
-        let count = count.clone();
+        };
         let tx = tx.clone();
-        thread::spawn(move || {
+        // A failed spawn drops the closure: the connection closes and the slot is returned.
+        let _ = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             let _ = stream.set_read_timeout(Some(TIMEOUT));
             let _ = stream.set_write_timeout(Some(TIMEOUT));
             // Test sockets are owned by their invoking user. They cannot access native output.
@@ -264,6 +296,8 @@ fn serve(listener: UnixListener, tx: SyncSender<Work>, synthetic: bool) {
                 })
                 .is_ok()
             {
+                // The main thread may be waiting for input in its run loop.
+                unsafe { native::uk_wake() };
                 if let Ok(response) = rx.recv_timeout(TIMEOUT) {
                     if let Ok(mut json) = serde_json::to_vec(&response) {
                         json.push(b'\n');
@@ -271,7 +305,6 @@ fn serve(listener: UnixListener, tx: SyncSender<Work>, synthetic: bool) {
                     }
                 }
             }
-            count.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -440,6 +473,19 @@ impl<B: Backend> Service<B> {
             self.active_layers = next;
             self.bump_seq();
         }
+    }
+    /// Time until the next held watch reply or scheduled restart falls due, if either is pending.
+    fn next_due(&self, now: Instant) -> Option<Duration> {
+        self.waiters
+            .iter()
+            .map(|w| w.deadline)
+            .chain(self.restart_at)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+    /// How long the loop may sleep on the IPC queue while remapping is off.
+    fn idle_wait(&self, now: Instant) -> Duration {
+        self.next_due(now).map_or(IDLE_WAIT, |due| due.min(IDLE_WAIT))
     }
     fn flush_waiters(&mut self, now: Instant) {
         if self.waiters.is_empty() {
@@ -794,7 +840,12 @@ impl<B: Backend> Service<B> {
         }
         true
     }
+    #[cfg(test)]
     fn tick(&mut self) {
+        self.tick_within(MAX_EVENT_WAIT_MS);
+    }
+    /// One pass of the capture loop, waiting at most `max_wait_ms` for input.
+    fn tick_within(&mut self, max_wait_ms: u64) {
         if !self.enabled {
             return;
         }
@@ -818,7 +869,12 @@ impl<B: Backend> Service<B> {
             .values()
             .filter_map(Engine::next_deadline_ms)
             .min();
-        let wait_ms = event_wait_ms(self.backend.now_ms(), deadline);
+        let mut wait_ms = event_wait_ms(self.backend.now_ms(), deadline).min(max_wait_ms);
+        // A held watch reply or a scheduled restart must not wait for the next key.
+        if let Some(due) = self.next_due(Instant::now()) {
+            let due_ms = u64::try_from(due.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
+            wait_ms = wait_ms.min(due_ms);
+        }
         self.backend.pump(wait_ms);
         // A power callback or session change during the wait must release input before output.
         if self.backend.fault()
@@ -1090,6 +1146,10 @@ fn run() -> Result<(), String> {
     }
     if args.len() == 2 && args[1] == "--self-test" {
         self_test()?;
+        // In a fresh process the wake path must have been exercised for real, not skipped.
+        if !unsafe { native::uk_wake_self_test_ran() } {
+            return Err("Wake self-test did not run".into());
+        }
         println!("Self-test passed: report encoding, bounded IPC, authorization, and synthetic-mode capture prohibition.");
         return Ok(());
     }
@@ -1132,6 +1192,8 @@ fn run() -> Result<(), String> {
     }
     let mut service = Service::new(synthetic);
     service.load()?;
+    // Bind the wake source to this thread before any client can ask for a wake.
+    unsafe { native::uk_wake_init() };
     let (tx, rx) = mpsc::sync_channel(64);
     thread::spawn(move || serve(listener, tx, synthetic));
     let mut last = Instant::now();
@@ -1149,18 +1211,36 @@ fn run() -> Result<(), String> {
         service.check_interruption(now.duration_since(last), wall_now.duration_since(wall).ok());
         last = now;
         wall = wall_now;
-        for work in rx.try_iter().take(16) {
+        // Remapping on: the run loop in tick() does the waiting, and `uk_wake` ends it for IPC.
+        // Remapping off: there is nothing to pump, so sleep on the IPC queue instead of polling.
+        let first = if service.enabled {
+            None
+        } else {
+            let first = match rx.recv_timeout(service.idle_wait(now)) {
+                Ok(work) => Some(work),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        "The IPC listener stopped; exiting so launchd restarts the helper.".into(),
+                    );
+                }
+            };
+            // A deliberate idle sleep is not a stall: restart the interruption clock after it.
+            last = Instant::now();
+            wall = std::time::SystemTime::now();
+            first
+        };
+        let mut handled = false;
+        for work in first.into_iter().chain(rx.try_iter()).take(16) {
             let authorized = work.authorized
                 && (synthetic || work.console_uid == unsafe { native::uk_console_uid() });
             service.dispatch(work.request, authorized, work.reply);
+            handled = true;
         }
-        service.tick();
+        // After a request, come straight back: an apply can spend over a second in the driver
+        // handshake, and the interruption clock must restart before the next long wait.
+        service.tick_within(if handled { 0 } else { MAX_EVENT_WAIT_MS });
         service.flush_waiters(Instant::now());
-        // Active input waits in CFRunLoop and wakes on its HID source; never add a pickup sleep.
-        // Disabled and synthetic modes have no native source, so retain a bounded idle sleep.
-        if !service.enabled {
-            thread::sleep(Duration::from_millis(MAX_EVENT_WAIT_MS));
-        }
     }
     // A clean signal exit (shutdown, restart, upgrade) keeps the resume intent; Drop then releases.
     if QUIT.load(Ordering::Relaxed) && (service.enabled || service.armed_resume) {
@@ -1190,6 +1270,7 @@ mod tests {
         ready: bool,
         fault: bool,
         fault_on_pump: bool,
+        pump_waits: Vec<u64>,
         capture_count: i32,
         begins: usize,
         captures: usize,
@@ -1212,6 +1293,7 @@ mod tests {
                 ready: true,
                 fault: false,
                 fault_on_pump: false,
+                pump_waits: Vec::new(),
                 capture_count: 1,
                 begins: 0,
                 captures: 0,
@@ -1265,8 +1347,9 @@ mod tests {
         fn fault(&self) -> bool {
             self.0.lock().unwrap().fault
         }
-        fn pump(&mut self, _wait_ms: u64) {
+        fn pump(&mut self, wait_ms: u64) {
             let mut s = self.0.lock().unwrap();
+            s.pump_waits.push(wait_ms);
             if s.fault_on_pump {
                 s.fault = true;
             }
@@ -1349,12 +1432,92 @@ mod tests {
     }
     #[test]
     fn event_wait_respects_due_deadlines_and_bounds_safety_checks() {
-        assert_eq!(event_wait_ms(100, None), 3);
-        assert_eq!(event_wait_ms(100, Some(200)), 3);
+        assert_eq!(event_wait_ms(100, None), MAX_EVENT_WAIT_MS);
+        assert_eq!(
+            event_wait_ms(100, Some(100 + 2 * MAX_EVENT_WAIT_MS)),
+            MAX_EVENT_WAIT_MS
+        );
         assert_eq!(event_wait_ms(100, Some(102)), 2);
         assert_eq!(event_wait_ms(100, Some(100)), 0);
         assert_eq!(event_wait_ms(100, Some(99)), 0);
         assert_eq!(event_wait_ms(u64::MAX - 1, Some(u64::MAX)), 1);
+        // The interruption check must see the loop come round well inside its 2 s window.
+        assert!(Duration::from_millis(MAX_EVENT_WAIT_MS) * 4 <= TIMEOUT);
+        assert!(IDLE_WAIT * 2 <= TIMEOUT);
+    }
+
+    #[test]
+    fn idle_sleep_ends_for_a_held_watch_reply_or_a_scheduled_restart() {
+        let dir = TempStateDir::new("idle-wait");
+        let uid = unsafe { libc::geteuid() };
+        let mut service =
+            Service::with_backend(FakeBackend::healthy(), false, dir.0.clone(), uid);
+        let now = Instant::now();
+        assert_eq!(service.idle_wait(now), IDLE_WAIT);
+
+        service.restart_at = Some(now + Duration::from_millis(40));
+        assert_eq!(service.idle_wait(now), Duration::from_millis(40));
+        service.restart_at = None;
+
+        let (reply, held) = mpsc::sync_channel(1);
+        let since = service.state_seq;
+        service.waiters.push(Waiter {
+            since,
+            deadline: now + Duration::from_millis(15),
+            reply,
+        });
+        assert_eq!(service.idle_wait(now), Duration::from_millis(15));
+        // Once the reply is due the sleep is zero, and flushing it restores the long sleep.
+        let late = now + Duration::from_millis(20);
+        assert_eq!(service.idle_wait(late), Duration::ZERO);
+        service.flush_waiters(late);
+        assert!(held.try_recv().is_ok());
+        assert_eq!(service.idle_wait(late), IDLE_WAIT);
+    }
+
+    #[test]
+    fn capture_wait_is_bounded_by_engine_deadlines_watch_replies_and_the_caller() {
+        let dir = TempStateDir::new("pump-wait");
+        let backend = FakeBackend::healthy();
+        let uid = unsafe { libc::geteuid() };
+        let mut service = Service::with_backend(backend.clone(), false, dir.0.clone(), uid);
+        let waits = |b: &FakeBackend| std::mem::take(&mut b.0.lock().unwrap().pump_waits);
+
+        // Remapping off: nothing is pumped at all.
+        service.tick();
+        assert!(waits(&backend).is_empty());
+
+        // Idle capture: one long wait, which input or `uk_wake` ends early.
+        assert!(service.handle(apply_macbook_request(true), true).ok);
+        service.tick();
+        assert_eq!(waits(&backend), vec![MAX_EVENT_WAIT_MS]);
+
+        // Straight after a request the loop comes round without waiting.
+        service.tick_within(0);
+        assert_eq!(waits(&backend), vec![0]);
+
+        // A pending hold-tap decision (F down, 220 ms threshold) is not slept through.
+        backend.push_key(7, 9, true, 10);
+        service.tick();
+        waits(&backend);
+        service.tick();
+        let pending = waits(&backend)[0];
+        assert!(pending > 0 && pending <= 220, "waited {pending} ms");
+
+        // A held watch reply bounds the wait too.
+        backend.0.lock().unwrap().now_ms = 1000;
+        service.tick();
+        waits(&backend);
+        let (reply, _held) = mpsc::sync_channel(1);
+        let since = service.state_seq;
+        service.waiters.push(Waiter {
+            since,
+            deadline: Instant::now() + Duration::from_millis(30),
+            reply,
+        });
+        service.tick();
+        let bounded = waits(&backend)[0];
+        assert!(bounded <= 30, "waited {bounded} ms");
     }
     #[test]
     fn rejects_malformed_oversized_and_unknown_fields() {
