@@ -374,11 +374,19 @@ impl Transport for NamedPipeTransport {
     }
 }
 
+/// Whether no keyboard service is listening at all.
 fn pipe_is_absent() -> bool {
-    matches!(
-        PipeClient::connect(WINDOWS_PIPE, Duration::from_millis(50)),
-        Err(PipeOpenError::NotOpen)
-    )
+    pipe_is_absent_at(WINDOWS_PIPE)
+}
+
+/// Asks Windows about the pipe's name without opening it. Opening the pipe only to drop it
+/// again cost the service a thread and a fresh pipe instance every time, and `watch` asks
+/// before each long poll.
+fn pipe_is_absent_at(endpoint: &str) -> bool {
+    let name = wide(endpoint);
+    // Nonzero: an instance is free to connect to. Zero with any error other than "not found":
+    // the pipe exists and its instances are busy.
+    unsafe { WaitNamedPipeW(name.as_ptr(), 1) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND }
 }
 
 fn query_login_startup() -> Option<String> {
@@ -711,4 +719,57 @@ pub fn refresh_permissions() -> Result<NativeStatus, String> {
 
 pub fn activate_driver() -> Result<String, String> {
     Err(WINDOWS_NO_DRIVER.into())
+}
+
+#[cfg(test)]
+mod windows_pipe_tests {
+    use super::*;
+
+    const PIPE_ACCESS_DUPLEX: u32 = 3;
+    /// Byte mode, non-blocking: `ConnectNamedPipe` answers at once whether a client arrived.
+    const PIPE_NOWAIT: u32 = 1;
+    const ERROR_PIPE_LISTENING: u32 = 536;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *const c_void,
+        ) -> Handle;
+        fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut Overlapped) -> i32;
+    }
+
+    /// The check used to open the pipe and drop it: a thread and a new pipe instance in the
+    /// service for every question, and `watch` asks before each long poll.
+    #[test]
+    fn asking_whether_the_service_is_there_does_not_connect_to_it() {
+        let endpoint = format!(r"\\.\pipe\ultimatekeyboards-probe-test-{}", std::process::id());
+        assert!(pipe_is_absent_at(&endpoint), "nothing listens yet");
+
+        let name = wide(&endpoint);
+        let server = unsafe {
+            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_NOWAIT, 1, 512, 512, 0, std::ptr::null())
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE, "create the test pipe: error {}", unsafe { GetLastError() });
+        assert!(!pipe_is_absent_at(&endpoint), "a listening service is not absent");
+        // Still listening means no client ever arrived: the question did not connect.
+        let connected = unsafe { ConnectNamedPipe(server, std::ptr::null_mut()) };
+        let error = unsafe { GetLastError() };
+        assert_eq!((connected, error), (0, ERROR_PIPE_LISTENING), "the check connected to the service");
+
+        // Busy is not absent: with its only instance taken, the pipe still exists.
+        let client = PipeClient::connect(&endpoint, Duration::from_millis(500));
+        assert!(client.is_ok(), "a real client can still connect");
+        assert!(!pipe_is_absent_at(&endpoint), "a busy service is not absent");
+
+        drop(client);
+        unsafe { CloseHandle(server) };
+        assert!(pipe_is_absent_at(&endpoint), "absent once the service has gone");
+    }
 }
