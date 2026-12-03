@@ -1,7 +1,7 @@
 // The Build tab inside the real keyboard screen (tests/visual/build-panel-fixture.tsx), in a
 // browser: a build that is running is still there after another tab was opened and cannot be
 // started twice, and a build that failed says why, also when it failed while another tab was
-// open. Starts its own vite (real Tauri plugins over mocked IPC) unless VISUAL_BASE_URL is set.
+// open. Coming back to the tab draws what the app already read, not placeholders. Starts its own vite (real Tauri plugins over mocked IPC) unless VISUAL_BASE_URL is set.
 //   PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs node tests/visual/build-panel.mjs
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -46,9 +46,14 @@ try {
     const refreshed = () => page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Refresh' && !b.disabled))
     const alert = page.getByRole('alert').filter({ hasText: FAILED })
     const shot = name => page.screenshot({ path: `${out}/${name}-${w}.png` })
+    const placeholders = () => page.evaluate(() => [...document.querySelectorAll('.skeleton')].filter(e => e.getClientRects().length > 0).length)
 
     await tab('Keymap').waitFor()
+    // Reads take a moment from here on. The first visit has nothing to draw yet, which also
+    // proves that the checks further down can see a placeholder.
+    await steer({ delay: 150 })
     await tab('Build').click()
+    await page.waitForFunction(() => [...document.querySelectorAll('.skeleton')].some(e => e.getClientRects().length > 0), null, { polling: 'raf', timeout: 2000 })
     await page.getByText('The config on screen has changes that are not built yet.').waitFor()
     await refreshed()
     await shot('ready')
@@ -60,6 +65,7 @@ try {
     await tab('Keymap').click()
     await button('Refresh').waitFor({ state: 'detached' })
     await tab('Build').click()
+    assert.equal(await placeholders(), 0, `${w}: back on the tab, what was already read is drawn at once`)
     await running.waitFor({ timeout: 3000 })
     assert.equal(await button('Building…').isDisabled(), true, `${w}: Build is not offered again while the build runs`)
     assert.equal(await button('Refresh').isDisabled(), true, `${w}: Refresh waits for the build`)
@@ -71,6 +77,7 @@ try {
     await steer({ run: 'failure', answered: null })
     await page.waitForFunction(() => window.__build.answered === 'failure', null, { timeout: 20_000 })
     await tab('Build').click()
+    assert.equal(await placeholders(), 0, `${w}: back on the tab after the failure, no placeholders`)
     await alert.waitFor({ timeout: 3000 })
     await refreshed()
     assert.equal(await alert.isVisible(), true, `${w}: the reason outlives the refresh`)

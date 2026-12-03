@@ -16,15 +16,19 @@ const NEW = 'b'.repeat(40)
 const FIRMWARE = ['corne_left.uf2', 'corne_right.uf2'].map(f => `${REPO}/firmware/${NEW}/${f}`)
 
 /** What GitHub does with the pushed commit, and what the app has asked for so far. */
-interface Steer { run: 'in_progress' | 'failure' | 'success'; pushed: boolean; pushes: number; downloads: number; answered: string | null }
-const steer: Steer = { run: 'in_progress', pushed: false, pushes: 0, downloads: 0, answered: null }
+interface Steer { run: 'in_progress' | 'failure' | 'success'; pushed: boolean; pushes: number; downloads: number; answered: string | null; delay: number }
+const steer: Steer = { run: 'in_progress', pushed: false, pushes: 0, downloads: 0, answered: null, delay: 0 }
 ;(window as unknown as { __build: Steer }).__build = steer
 
 const run = (id: number, sha: string, status: string, conclusion: string | null, displayTitle: string) =>
   ({ databaseId: id, status, conclusion, displayTitle, createdAt: `2026-01-0${id}T00:00:00Z`, updatedAt: `2026-01-0${id}T00:00:00Z`, headSha: sha, url: `https://github.com/me/zmk-config/actions/runs/${id}` })
 const enc = (s: string) => Array.from(new TextEncoder().encode(s))
 
+/** Reading the repo and GitHub takes `steer.delay` ms, so a tab that redraws from nothing shows it. */
+const READS = new Set(['git_repo_status', 'git_diff_file', 'list_firmware', 'gh_info', 'gh_run_list'])
+
 mockIPC(async (cmd, args: any) => {
+  if (steer.delay && READS.has(cmd)) await new Promise(r => setTimeout(r, steer.delay))
   switch (cmd) {
     case 'git_repo_status': return { branch: 'main', ahead: 0, behind: 0, changes: steer.pushed ? [] : [' M config/corne.keymap'], remote: 'origin', github: 'me/zmk-config', head: steer.pushed ? NEW : OLD }
     case 'git_diff_file': return steer.pushed ? '' : '-            &kp A\n+            &kp B\n'
