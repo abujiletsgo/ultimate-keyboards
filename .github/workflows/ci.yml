@@ -108,16 +108,18 @@ jobs:
           path: target-e2e/release/ultimate-keyboards-remapper-win.exe
           if-no-files-found: error
       # The keyboard service end to end on this runner: the real hook, engine and SendInput. Keys go
-      # only to the script's own window, and a runner that cannot focus it says so instead of passing.
-      - run: bun native/service-win/e2e/make-profile.ts > e2e-profile.json
-      - id: e2e
-        continue-on-error: true
+      # only to the script's own window. x64 only: the ARM64 image (Windows 11) keeps Windows' own
+      # shell apps in front (the welcome app, then Search), Windows lets no other program take the
+      # keyboard from them, and the script then refuses to send keys (runs 47087982435, 47089566314).
+      - if: matrix.arch == 'x64'
+        run: bun native/service-win/e2e/make-profile.ts > e2e-profile.json
+      - if: matrix.arch == 'x64'
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File native/service-win/e2e/run-e2e.ps1 -Service target-e2e/release/ultimate-keyboards-remapper-win.exe -Profile e2e-profile.json -Out e2e-result.json
           Get-Content e2e-result.json
           if (-not (Get-Content e2e-result.json -Raw | ConvertFrom-Json).ok) { exit 1 }
-      - if: always()
+      - if: always() && matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           name: uk-remapper-e2e-result-${{ matrix.arch }}
