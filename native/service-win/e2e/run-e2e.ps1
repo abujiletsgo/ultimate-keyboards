@@ -5,6 +5,8 @@
 #         mac-import = the Mac default profile exported and imported with "Import and swap" (make-profile.ts --import).
 # The service must be the test-only build (cargo --features e2e): only it acts on keys tagged E2E_TAG.
 # Keys go only to this script's own recorder window; focus is checked before every key and the run aborts otherwise.
+# When Windows will not hand the recorder the keyboard, the script clicks the recorder once, and only if that spot on
+# the screen is the recorder's own.
 param(
   [Parameter(Mandatory)] [string] $Service,
   [Parameter(Mandatory)] [string] $Profile,
@@ -13,6 +15,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -24,6 +27,35 @@ public static class UkE2E {
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int x; public int y; }
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint how);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int max);
+  // A click on the recorder, the way a person hands a window the keyboard. Refused unless that spot on the
+  // screen is the recorder's own, so nothing else is ever clicked.
+  public static bool Click(IntPtr window, int x, int y) {
+    POINT p; p.x = x; p.y = y;
+    IntPtr at = WindowFromPoint(p);
+    if (at == IntPtr.Zero || GetAncestor(at, 2) != window) return false; // GA_ROOT
+    if (!SetCursorPos(x, y)) return false;
+    var i = new INPUT[2];
+    i[0].type = 0; i[0].u.mi.dwFlags = 0x0002u; // LEFTDOWN
+    i[1].type = 0; i[1].u.mi.dwFlags = 0x0004u; // LEFTUP
+    return SendInput(2, i, Marshal.SizeOf(typeof(INPUT))) == 2;
+  }
+  // Which program has the keyboard, for the report when the recorder cannot get it: the program and its
+  // window class only, because a window title can be private.
+  public static string Foreground() {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "no window has the keyboard";
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    var cls = new System.Text.StringBuilder(128); GetClassName(h, cls, cls.Capacity);
+    string program = "an unknown program";
+    try { program = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch (Exception) { }
+    return program + " has the keyboard, window class " + cls;
+  }
   // Must match native/service-win/src/win/hook.rs E2E_TAG.
   public const ulong E2E_TAG = 0x55554B45;
   public static bool Key(ushort scan, bool up) {
@@ -78,8 +110,14 @@ try {
   $form.Show(); $form.Activate(); $box.Focus() | Out-Null
   function Pump([int] $ms) { $until = [DateTime]::UtcNow.AddMilliseconds($ms); do { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 2 } while ([DateTime]::UtcNow -lt $until) }
   Pump 400
-  for ($i = 0; $i -lt 10 -and [UkE2E]::GetForegroundWindow() -ne $form.Handle; $i++) { [void][UkE2E]::SetForegroundWindow($form.Handle); $form.Activate(); Pump 200 }
-  if ([UkE2E]::GetForegroundWindow() -ne $form.Handle) { throw 'recorder window could not take focus; no keys were sent' }
+  function HasKeyboard { [UkE2E]::GetForegroundWindow() -eq $form.Handle }
+  for ($i = 0; $i -lt 10 -and -not (HasKeyboard); $i++) { [void][UkE2E]::SetForegroundWindow($form.Handle); $form.Activate(); Pump 200 }
+  # Windows may refuse to hand the keyboard to a program nobody has touched yet. A click does it the way a person would.
+  if (-not (HasKeyboard)) {
+    $spot = $box.PointToScreen((New-Object System.Drawing.Point -ArgumentList ([int]($box.Width / 2)), ([int]($box.Height / 2))))
+    if ([UkE2E]::Click($form.Handle, $spot.X, $spot.Y)) { Pump 500 }
+  }
+  if (-not (HasKeyboard)) { throw "recorder window could not take focus; no keys were sent ($([UkE2E]::Foreground()); session $([System.Diagnostics.Process]::GetCurrentProcess().SessionId))" }
 
   $scan = @{ a = 0x1E; d = 0x20; e = 0x12; f = 0x21; h = 0x23; i = 0x17; j = 0x24; k = 0x25; l = 0x26; o = 0x18; u = 0x16; w = 0x11 }
   function K([string] $k, [bool] $up) {

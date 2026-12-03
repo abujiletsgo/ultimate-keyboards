@@ -87,8 +87,10 @@ jobs:
       # The whole library suite on real Windows. It includes B-9 (the app's Windows client must
       # be the real one, not the stand-in), the one-running-copy claim and the pipe probe.
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      # Includes the real service on a real pipe (tests/real_service_windows.rs): it must not run
+      # while idle and must leave no handles behind. --nocapture prints what it measured.
       - if: hashFiles('native/service-win/Cargo.toml') != ''
-        run: cargo test --locked --manifest-path native/service-win/Cargo.toml
+        run: cargo test --locked --manifest-path native/service-win/Cargo.toml -- --nocapture
       - if: hashFiles('native/service-win/Cargo.toml') != ''
         run: cargo clippy --locked --manifest-path native/service-win/Cargo.toml --all-targets -- -D warnings
       # Unsigned per-user NSIS installer with the keyboard service bundled (KE-75).
