@@ -24,7 +24,8 @@ jobs:
         with:
           workspaces: src-tauri
       - run: cargo check --manifest-path src-tauri/Cargo.toml
-      - run: cargo test --manifest-path src-tauri/Cargo.toml native_remapping --lib
+      # The whole library suite: device bridges, bounded tool runs and child reaping included.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
   native:
     runs-on: macos-latest
     steps:
@@ -40,6 +41,8 @@ jobs:
       - run: cargo build --locked --manifest-path native/service/Cargo.toml
       - run: native/service/target/debug/ultimate-keyboards-remapper --self-test
       - run: python3 native/service/tests/ipc_smoke.py native/service/target/debug/ultimate-keyboards-remapper
+      # An idle helper sleeps: it used to wake about 270 times a second.
+      - run: python3 native/service/tests/idle_wakeups.py native/service/target/debug/ultimate-keyboards-remapper
       - run: cargo clippy --locked --manifest-path native/engine/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path native/service/Cargo.toml --all-targets -- -D warnings
       - run: python3 -m unittest discover -s native/service/tests
@@ -81,10 +84,13 @@ jobs:
       # generate_context! needs the frontend dist to exist.
       - run: bunx vite build
       - run: cargo build --manifest-path src-tauri/Cargo.toml
-      # B-9: the app's Windows client must be the real one, not the stand-in.
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib windows_client_tests
+      # The whole library suite on real Windows. It includes B-9 (the app's Windows client must
+      # be the real one, not the stand-in), the one-running-copy claim and the pipe probe.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - if: hashFiles('native/service-win/Cargo.toml') != ''
         run: cargo test --locked --manifest-path native/service-win/Cargo.toml
+      - if: hashFiles('native/service-win/Cargo.toml') != ''
+        run: cargo clippy --locked --manifest-path native/service-win/Cargo.toml --all-targets -- -D warnings
       # Unsigned per-user NSIS installer with the keyboard service bundled (KE-75).
       - run: native/packaging/windows/build-installer.sh
       - uses: actions/upload-artifact@v4
@@ -99,3 +105,19 @@ jobs:
           name: uk-remapper-e2e-${{ matrix.arch }}
           path: target-e2e/release/ultimate-keyboards-remapper-win.exe
           if-no-files-found: error
+      # The keyboard service end to end on this runner: the real hook, engine and SendInput. Keys go
+      # only to the script's own window, and a runner that cannot focus it says so instead of passing.
+      - run: bun native/service-win/e2e/make-profile.ts > e2e-profile.json
+      - id: e2e
+        continue-on-error: true
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File native/service-win/e2e/run-e2e.ps1 -Service target-e2e/release/ultimate-keyboards-remapper-win.exe -Profile e2e-profile.json -Out e2e-result.json
+          Get-Content e2e-result.json
+          if (-not (Get-Content e2e-result.json -Raw | ConvertFrom-Json).ok) { exit 1 }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uk-remapper-e2e-result-${{ matrix.arch }}
+          path: e2e-result.json
+          if-no-files-found: warn
