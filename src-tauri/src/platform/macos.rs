@@ -158,6 +158,46 @@ pub fn install_karabiner_rules(title: &str, json: &str) -> Result<String, String
     Ok(path.display().to_string())
 }
 
+/// macOS runs one copy of an app and tells that copy about a later launch itself (a reopen,
+/// handled in lib.rs), so there is nothing to claim: this process always goes ahead.
+pub fn claim_single_instance(_show_running_copy: bool) -> bool {
+    true
+}
+
+/// See [`claim_single_instance`]: later launches arrive as reopen events instead.
+pub fn on_second_launch(_show: impl Fn() + Send + 'static) {}
+
+/// Windows tells later launches that this copy is quitting; macOS never starts a second copy.
+pub fn announce_quit() {}
+
+/// A tool the app started, together with whatever that tool starts in turn (`git push` runs
+/// `git-remote-https` or `ssh`). The tool gets a process group of its own, so the whole group
+/// can be stopped at once.
+pub struct ToolFamily;
+
+impl ToolFamily {
+    /// Call before the tool is started.
+    pub fn prepare(cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    /// Call right after the tool is started.
+    pub fn of(_tool: &std::process::Child) -> Self {
+        ToolFamily
+    }
+
+    /// Stop the tool and everything it started, and collect the tool. Only for a tool that has
+    /// not been collected yet: until then its id names its group and nothing else.
+    pub fn stop(&self, tool: &mut std::process::Child) {
+        // SAFETY: a plain signal call. The tool has not been collected (see above), so its
+        // group id cannot have been given to an unrelated process.
+        unsafe { libc::killpg(tool.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = tool.kill();
+        let _ = tool.wait();
+    }
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;

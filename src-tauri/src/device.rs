@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::Emitter;
 
@@ -96,6 +96,11 @@ impl<T> Registry<T> {
 
     pub fn values(&self) -> impl Iterator<Item = &Arc<T>> {
         self.items.values()
+    }
+
+    /// Empty the table and hand the items back, so the caller drops them outside the lock.
+    pub fn take_all(&mut self) -> Vec<Arc<T>> {
+        self.items.drain().map(|(_, item)| item).collect()
     }
 }
 
@@ -336,7 +341,7 @@ pub fn list_usb_keyboards() -> Result<Vec<UsbKeyboard>, String> {
 struct SerialConn {
     path: String,
     writer: Mutex<Box<dyn serialport::SerialPort>>,
-    stop: Arc<AtomicBool>,
+    flags: Arc<SerialFlags>,
 }
 
 static SERIAL: LazyLock<Mutex<Registry<SerialConn>>> = LazyLock::new(|| Mutex::new(Registry::new(MAX_OPEN)));
@@ -353,48 +358,125 @@ struct SerialClosed {
     error: Option<String>,
 }
 
+/// A reader blocks in `read` for at most this long before it looks at its stop flag.
+const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(50);
+/// How long `serial_open` waits for a bridge on the same port that is already closing.
+const SERIAL_REOPEN_WAIT: Duration = Duration::from_millis(500);
+/// A read that returns no bytes without timing out means end of file. This many in a row,
+/// 5 ms apart, and the port counts as gone.
+const EMPTY_READS_BEFORE_CLOSED: u32 = 20;
+
+/// A port that was just closed stays in the table until its reader sees the stop flag (one read
+/// time-out at most). Wait that out, so closing a keyboard and opening it again straight away
+/// cannot fail as "already open". A port that is open and not closing is refused at once.
+fn wait_until_serial_is_free(path: &str) -> Result<(), String> {
+    let deadline = Instant::now() + SERIAL_REOPEN_WAIT;
+    loop {
+        let closing = match SERIAL.lock().unwrap().values().find(|c| c.path == path) {
+            None => return Ok(()),
+            Some(conn) => conn.flags.stop.load(Ordering::SeqCst),
+        };
+        if !closing || Instant::now() >= deadline {
+            return Err(format!("{path} is already open"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Move bytes from the port to `on_data` until `stop` is set (`None`) or the port fails (why).
+fn read_serial(reader: &mut dyn Read, stop: &AtomicBool, mut on_data: impl FnMut(&[u8])) -> Option<String> {
+    let mut buf = [0u8; 1024];
+    let mut empty_reads = 0u32;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match reader.read(&mut buf) {
+            // An unplugged port can report "readable" and then hand back nothing, at once and
+            // every time. Asking again straight away would keep one core busy until the app quit.
+            Ok(0) => {
+                empty_reads += 1;
+                if empty_reads >= EMPTY_READS_BEFORE_CLOSED {
+                    return Some("serial port closed: the keyboard stopped answering".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(n) => {
+                empty_reads = 0;
+                on_data(&buf[..n]);
+            }
+            // A time-out is the port being quiet, not gone.
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => empty_reads = 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Some(format!("serial port closed: {e}")),
+        }
+    }
+}
+
+/// What the reader of a bridge is told from outside.
+#[derive(Default)]
+struct SerialFlags {
+    /// Stop reading.
+    stop: AtomicBool,
+    /// The page that opened the bridge is gone. Nothing more is reported: the id means nothing
+    /// to the page that comes next, which would keep a route for it for good.
+    forgotten: AtomicBool,
+}
+
+/// What a bridge's reader has to say to its page.
+enum SerialNews<'a> {
+    Data(&'a [u8]),
+    Closed(Option<String>),
+}
+
+/// Run a bridge's reader to its end, passing on what it has to say unless its page is gone.
+fn report_serial(reader: &mut dyn Read, flags: &SerialFlags, mut tell: impl FnMut(SerialNews)) {
+    let error = read_serial(reader, &flags.stop, |bytes| {
+        if !flags.forgotten.load(Ordering::SeqCst) {
+            tell(SerialNews::Data(bytes));
+        }
+    });
+    if !flags.forgotten.load(Ordering::SeqCst) {
+        tell(SerialNews::Closed(error));
+    }
+}
+
 /// Open a ZMK Studio serial port. Returns a bridge id; incoming bytes arrive
 /// as `serial-data` events until `serial-closed`.
 #[tauri::command(async)]
 pub fn serial_open(app: tauri::AppHandle, path: String) -> Result<u32, String> {
     let known: Vec<String> = scan_serial().into_iter().map(|s| s.path).collect();
     validate_serial_path(&path, &known)?;
-    if SERIAL.lock().unwrap().values().any(|c| c.path == path) {
-        return Err(format!("{path} is already open"));
-    }
+    wait_until_serial_is_free(&path)?;
     let mut port = serialport::new(path.as_str(), 115_200)
-        .timeout(Duration::from_millis(50))
+        .timeout(SERIAL_READ_TIMEOUT)
         .open()
         .map_err(|e| format!("cannot open {path}: {e}"))?;
     // CDC-ACM ignores the baud rate; some device stacks only send once DTR is up.
     let _ = port.write_data_terminal_ready(true);
     let mut reader = port.try_clone().map_err(|e| format!("cannot open {path}: {e}"))?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let flags = Arc::new(SerialFlags::default());
     let id = SERIAL.lock().unwrap().insert(SerialConn {
         path: path.clone(),
         writer: Mutex::new(port),
-        stop: stop.clone(),
+        flags: flags.clone(),
     })?;
 
     std::thread::Builder::new()
         .name(format!("serial-reader-{id}"))
         .spawn(move || {
-            let mut buf = [0u8; 1024];
-            let error = loop {
-                if stop.load(Ordering::SeqCst) {
-                    break None;
+            report_serial(&mut reader, &flags, |news| match news {
+                SerialNews::Data(bytes) => {
+                    let _ = app.emit("serial-data", SerialData { id, bytes: bytes.to_vec() });
                 }
-                match reader.read(&mut buf) {
-                    Ok(0) => continue,
-                    Ok(n) => {
-                        let _ = app.emit("serial-data", SerialData { id, bytes: buf[..n].to_vec() });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => break Some(format!("serial port closed: {e}")),
+                SerialNews::Closed(error) => {
+                    // Out of the table before the page hears of it, so it can open the port again at once.
+                    SERIAL.lock().unwrap().remove(id);
+                    let _ = app.emit("serial-closed", SerialClosed { id, error });
                 }
-            };
+            });
+            // A reader whose page is gone says nothing, and still leaves the table.
             SERIAL.lock().unwrap().remove(id);
-            let _ = app.emit("serial-closed", SerialClosed { id, error });
         })
         .map_err(|e| {
             SERIAL.lock().unwrap().remove(id);
@@ -418,7 +500,7 @@ pub fn serial_write(id: u32, bytes: Vec<u8>) -> Result<(), String> {
 #[tauri::command]
 pub fn serial_close(id: u32) -> Result<(), String> {
     let conn = SERIAL.lock().unwrap().get(id).ok_or("serial port is not open")?;
-    conn.stop.store(true, Ordering::SeqCst);
+    conn.flags.stop.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -485,6 +567,19 @@ pub fn hid_transact(id: u32, report: Vec<u8>, timeout_ms: Option<i32>) -> Result
 #[tauri::command]
 pub fn hid_close(id: u32) -> Result<(), String> {
     HID.lock().unwrap().remove(id).map(|_| ()).ok_or_else(|| "HID device is not open".to_string())
+}
+
+/// Close every bridge. Their ids live only in the page that opened them, so once that page is
+/// gone (a reload, or the app quitting) nothing else can close them: a serial port would stay
+/// open with its reader polling, the next open of that keyboard would be refused as "already
+/// open", and lost HID handles would fill the table until the app was restarted.
+pub fn close_all() {
+    for conn in SERIAL.lock().unwrap().values() {
+        conn.flags.forgotten.store(true, Ordering::SeqCst);
+        conn.flags.stop.store(true, Ordering::SeqCst);
+    }
+    let hid = HID.lock().unwrap().take_all();
+    drop(hid);
 }
 
 // ── Vial definition ─────────────────────────────────────────────────────────
@@ -668,6 +763,106 @@ mod tests {
         r.remove(id);
         assert!(r.insert(3).is_ok());
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn registry_take_all_empties_the_table_and_frees_its_slots() {
+        let mut r: Registry<u8> = Registry::new(2);
+        r.insert(1).unwrap();
+        r.insert(2).unwrap();
+        assert!(r.insert(3).is_err());
+        assert_eq!(r.take_all().len(), 2);
+        assert_eq!(r.len(), 0);
+        assert!(r.insert(3).is_ok());
+    }
+
+    /// A port that plays back a script of reads, then reports end of file for ever.
+    struct ScriptedPort {
+        script: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        reads: u32,
+    }
+
+    impl ScriptedPort {
+        fn new(script: Vec<std::io::Result<Vec<u8>>>) -> Self {
+            Self { script: script.into(), reads: 0 }
+        }
+    }
+
+    impl Read for ScriptedPort {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            match self.script.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// The reader used to retry an empty read at once, for ever: one core busy until the app quit.
+    #[test]
+    fn serial_reader_gives_up_on_a_port_that_only_reports_end_of_file() {
+        let stop = AtomicBool::new(false);
+        let mut port = ScriptedPort::new(Vec::new());
+        let mut got = Vec::new();
+        let error = read_serial(&mut port, &stop, |bytes| got.extend_from_slice(bytes));
+        assert_eq!(error.as_deref(), Some("serial port closed: the keyboard stopped answering"));
+        assert_eq!(port.reads, EMPTY_READS_BEFORE_CLOSED);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn serial_reader_passes_bytes_on_and_only_an_unbroken_run_of_empty_reads_closes_it() {
+        let stop = AtomicBool::new(false);
+        let almost = EMPTY_READS_BEFORE_CLOSED - 1;
+        let mut script: Vec<std::io::Result<Vec<u8>>> = Vec::new();
+        script.extend((0..almost).map(|_| Ok(Vec::new())));
+        script.push(Ok(vec![1, 2]));
+        script.extend((0..almost).map(|_| Ok(Vec::new())));
+        script.push(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "quiet")));
+        script.extend((0..almost).map(|_| Ok(Vec::new())));
+        script.push(Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal")));
+        script.push(Ok(vec![3]));
+        script.push(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "unplugged")));
+        let mut port = ScriptedPort::new(script);
+        let mut got = Vec::new();
+        let error = read_serial(&mut port, &stop, |bytes| got.extend_from_slice(bytes));
+        assert_eq!(error.as_deref(), Some("serial port closed: unplugged"));
+        assert_eq!(got, [1, 2, 3]);
+    }
+
+    #[test]
+    fn serial_reader_stops_when_asked_without_reading_again() {
+        let stop = AtomicBool::new(true);
+        let mut port = ScriptedPort::new(vec![Ok(vec![9])]);
+        assert_eq!(read_serial(&mut port, &stop, |_| panic!("no data after a stop")), None);
+        assert_eq!(port.reads, 0);
+    }
+
+    /// After a reload the old page's readers still reported their last bytes and their end, with
+    /// ids the new page never opened; it kept a route for each of them for good.
+    #[test]
+    fn a_reader_whose_page_is_gone_reports_nothing_more() {
+        let unplugged = || Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "unplugged"));
+        let flags = SerialFlags::default();
+        flags.forgotten.store(true, Ordering::SeqCst);
+        // Bytes that arrive after the page went, then the port failing: neither is reported.
+        let mut port = ScriptedPort::new(vec![Ok(vec![7]), unplugged()]);
+        report_serial(&mut port, &flags, |_| panic!("nobody is left to tell"));
+        assert_eq!(port.reads, 2);
+
+        // A page that is still there hears both.
+        let flags = SerialFlags::default();
+        let mut port = ScriptedPort::new(vec![Ok(vec![7]), unplugged()]);
+        let mut heard = Vec::new();
+        report_serial(&mut port, &flags, |news| match news {
+            SerialNews::Data(bytes) => heard.push(format!("data {bytes:?}")),
+            SerialNews::Closed(error) => heard.push(format!("closed {}", error.unwrap_or_default())),
+        });
+        assert_eq!(heard, ["data [7]", "closed serial port closed: unplugged"]);
     }
 
     #[test]

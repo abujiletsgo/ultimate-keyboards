@@ -9,9 +9,29 @@
 //! No tokens are stored.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::platform::ToolFamily;
+
+/// A question `git` answers from the local repository (status, diff, rev-parse).
+const LOCAL: Duration = Duration::from_secs(30);
+/// A small question for GitHub (`gh run list`, `gh auth status`).
+const QUERY: Duration = Duration::from_secs(60);
+/// Anything that moves data to or from GitHub. Slow links and a sign-in window are normal;
+/// a wait with no end is not.
+const TRANSFER: Duration = Duration::from_secs(600);
+/// How long a tool that has ended may keep its output open. Something it started can hold it
+/// (a helper left running); what the tool itself wrote has been read by then.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+/// How often a running tool is looked at, to notice one that ended while its output is held open.
+const RUNNING_CHECK: Duration = Duration::from_millis(250);
+/// The same once its output is closed and it is about to end.
+const ENDING_CHECK: Duration = Duration::from_millis(10);
 
 /// Keep a console window from flashing up for every `git`/`gh`/`curl` call
 /// from the GUI app on Windows (CREATE_NO_WINDOW). No-op elsewhere.
@@ -84,18 +104,142 @@ fn git_path(rel: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-pub(crate) fn run(bin: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+/// What a finished tool left behind.
+struct ToolOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// What a reader thread has collected from one pipe so far.
+type Collected = Arc<Mutex<Vec<u8>>>;
+
+/// Read a child's pipe to its end on a thread of its own, into `into`, then say so on `done`.
+fn drain(pipe: Option<impl Read + Send + 'static>, into: &Collected, done: &mpsc::Sender<()>) -> std::io::Result<()> {
+    let (into, done) = (into.clone(), done.clone());
+    std::thread::Builder::new().name("tool-output".into()).spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    })?;
+    Ok(())
+}
+
+/// Run a tool to its end, or stop it after `limit`. Without a limit, a `git push` or a
+/// `gh run download` on a dead connection kept its process and the thread waiting on it for as
+/// long as the app ran, and the Build panel stayed busy for good.
+fn run_tool(bin: &Path, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Result<ToolOutput, String> {
     let mut cmd = Command::new(bin);
     hide_console(&mut cmd);
-    cmd.args(args);
+    ToolFamily::prepare(&mut cmd);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    let out = cmd.output().map_err(|e| format!("{}: {e}", bin.display()))?;
-    if out.status.success() {
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
+    // Stopping only the process started here would leave what it started in turn running
+    // (`git-remote-https`, `ssh`, the real git behind the Windows launcher), with the output
+    // pipes and the threads reading them held open.
+    let family = ToolFamily::of(&child);
+    let deadline = Instant::now() + limit;
+    let late = || {
+        let tool = bin.file_stem().unwrap_or(bin.as_os_str()).to_string_lossy().to_string();
+        format!("{tool} did not finish within {} seconds and was stopped. Check the connection, then try again.", limit.as_secs())
+    };
+    // Both pipes are read while the tool runs (a full pipe would block it).
+    let (done, closed) = mpsc::channel();
+    let collected: [Collected; 2] = Default::default();
+    let readers = drain(child.stdout.take(), &collected[0], &done).and_then(|()| drain(child.stderr.take(), &collected[1], &done));
+    drop(done);
+    if let Err(e) = readers {
+        family.stop(&mut child);
+        return Err(format!("{}: {e}", bin.display()));
+    }
+    let mut open_pipes = 2;
+    let mut ended: Option<(std::process::ExitStatus, Instant)> = None;
+    let status = loop {
+        if ended.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => ended = Some((status, Instant::now())),
+                Ok(None) => {}
+                Err(e) => {
+                    family.stop(&mut child);
+                    return Err(format!("{}: {e}", bin.display()));
+                }
+            }
+        }
+        let now = Instant::now();
+        let wait = match ended {
+            Some((status, _)) if open_pipes == 0 => break status,
+            // The tool has ended but its output is still open: something it started holds it
+            // (a helper left running). What the tool itself wrote is read after a moment.
+            Some((status, at)) => match (at + OUTPUT_GRACE).checked_duration_since(now) {
+                Some(left) if !left.is_zero() => left,
+                _ => break status,
+            },
+            None if now >= deadline => {
+                family.stop(&mut child);
+                return Err(late());
+            }
+            // Its output is closed, so the tool is ending: this runs once or twice.
+            None if open_pipes == 0 => ENDING_CHECK.min(deadline - now),
+            None => RUNNING_CHECK.min(deadline - now),
+        };
+        if open_pipes == 0 {
+            std::thread::sleep(wait);
+        } else {
+            match closed.recv_timeout(wait) {
+                Ok(()) => open_pipes -= 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => open_pipes = 0,
+            }
+        }
+    };
+    let [stdout, stderr] = collected.map(|c| std::mem::take(&mut *c.lock().unwrap_or_else(|e| e.into_inner())));
+    Ok(ToolOutput { success: status.success(), stdout, stderr })
+}
+
+
+fn run_within(bin: &Path, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Result<String, String> {
+    let out = run_tool(bin, args, cwd, limit)?;
+    if out.success {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Run a tool and return its stdout, or its stderr as the error. Bounded by the longest limit;
+/// callers that know their tool answers quickly use [`run_within`].
+pub(crate) fn run(bin: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    run_within(bin, args, cwd, TRANSFER)
+}
+
+/// A scratch folder that is removed again however its owner returns.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("{prefix}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -129,21 +273,30 @@ fn is_sha(s: &str) -> bool {
 /// Turn an absolute (or repo-relative) path into a repo-relative one, refusing
 /// anything outside the repository.
 fn repo_rel(repo: &Path, path: &str) -> Result<String, String> {
+    let outside = || format!("{path} is outside the repository");
     let pb = Path::new(path);
-    let rel = if pb.is_absolute() {
-        pb.strip_prefix(repo).map_err(|_| format!("{path} is outside the repository"))?.to_path_buf()
-    } else {
-        pb.to_path_buf()
-    };
-    if rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) || rel.as_os_str().is_empty() {
-        return Err(format!("{path} is outside the repository"));
+    let rel = if pb.is_absolute() { pb.strip_prefix(repo).map_err(|_| outside())? } else { pb };
+    // Only plain names may remain. On Windows a path can be rooted without being absolute
+    // (`\x`, `/x`, `C:x`); those used to pass as paths inside the repository.
+    let mut clean = PathBuf::new();
+    for part in rel.components() {
+        match part {
+            std::path::Component::Normal(name) => clean.push(name),
+            std::path::Component::CurDir => {}
+            _ => return Err(outside()),
+        }
     }
-    Ok(git_path(&rel))
+    // Nothing left means the repository itself, which is not a file to commit.
+    if clean.as_os_str().is_empty() {
+        return Err(outside());
+    }
+    Ok(git_path(&clean))
 }
 
 #[tauri::command(async)]
 pub fn git_repo_status(repo: String) -> Result<RepoStatus, String> {
     let p = check_repo(&repo)?;
+    let run = |bin: &Path, args: &[&str], cwd: Option<&Path>| run_within(bin, args, cwd, LOCAL);
     let branch = run(&git(), &["rev-parse", "--abbrev-ref", "HEAD"], Some(&p))?.trim().to_string();
     let (mut ahead, mut behind) = (0u32, 0u32);
     if let Ok(counts) = run(&git(), &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], Some(&p)) {
@@ -204,7 +357,7 @@ pub fn git_commit_push(repo: String, paths: Vec<String>, message: String) -> Res
 pub fn git_diff_file(repo: String, path: String) -> Result<String, String> {
     let p = check_repo(&repo)?;
     let rel = git_path(Path::new(&path).strip_prefix(&p).map_err(|_| "file is outside the repository".to_string())?);
-    run(&git(), &["diff", "--no-color", "--", &rel], Some(&p))
+    run_within(&git(), &["diff", "--no-color", "--", &rel], Some(&p), LOCAL)
 }
 
 #[derive(serde::Serialize)]
@@ -219,14 +372,12 @@ pub fn gh_info() -> GhInfo {
     let Some(gh) = find_gh() else {
         return GhInfo { available: false, logged_in: false, detail: "gh CLI not found (macOS: brew install gh; Windows: winget install GitHub.cli)".into() };
     };
-    let mut cmd = Command::new(&gh);
-    hide_console(&mut cmd);
-    match cmd.args(["auth", "status"]).output() {
+    match run_tool(&gh, &["auth", "status"], None, QUERY) {
         Ok(o) => {
             let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            GhInfo { available: true, logged_in: o.status.success(), detail: text.lines().take(3).collect::<Vec<_>>().join(" ") }
+            GhInfo { available: true, logged_in: o.success, detail: text.lines().take(3).collect::<Vec<_>>().join(" ") }
         }
-        Err(e) => GhInfo { available: true, logged_in: false, detail: e.to_string() },
+        Err(e) => GhInfo { available: true, logged_in: false, detail: e },
     }
 }
 
@@ -246,7 +397,7 @@ pub fn gh_run_list(repo: String, branch: String, limit: u32, commit: Option<Stri
         }
         args.extend(["--commit", c]);
     }
-    run(&gh, &args, Some(&p))
+    run_within(&gh, &args, Some(&p), QUERY)
 }
 
 /// Download every artifact of a run into `<repo>/firmware/<sha>/` and list the uf2 files found.
@@ -258,11 +409,14 @@ pub fn gh_run_download(repo: String, run_id: u64, sha: String) -> Result<Vec<Str
         return Err("invalid commit sha".into());
     }
     let dest = p.join("firmware").join(&sha);
+    // Removed again on every way out: a failed download used to leave its files in the
+    // system's temporary folder.
+    let tmp = ScratchDir::new(&format!("uk-artifacts-{run_id}"));
+    let tmp_arg = tmp.0.to_str().ok_or("the temporary folder's path is not valid text")?;
+    run(&gh, &["run", "download", &run_id.to_string(), "-D", tmp_arg], Some(&p))?;
+    // Only now replace what an earlier download left: a failed one keeps the firmware it had.
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let tmp = std::env::temp_dir().join(format!("uk-artifacts-{run_id}"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    run(&gh, &["run", "download", &run_id.to_string(), "-D", tmp.to_str().unwrap()], Some(&p))?;
     let mut found = Vec::new();
     fn walk(dir: &Path, dest: &Path, found: &mut Vec<String>) {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -279,8 +433,7 @@ pub fn gh_run_download(repo: String, run_id: u64, sha: String) -> Result<Vec<Str
             }
         }
     }
-    walk(&tmp, &dest, &mut found);
-    let _ = std::fs::remove_dir_all(&tmp);
+    walk(&tmp.0, &dest, &mut found);
     found.sort();
     Ok(found)
 }
@@ -382,12 +535,25 @@ mod tests {
 
     #[test]
     fn repo_rel_rejects_outside_paths() {
-        let repo = Path::new("/r/cfg");
-        assert_eq!(repo_rel(repo, "/r/cfg/config/a.keymap").unwrap(), "config/a.keymap");
+        // A folder that is absolute on the system the test runs on.
+        let repo = if cfg!(windows) { Path::new(r"C:\r\cfg") } else { Path::new("/r/cfg") };
+        let inside = repo.join("config").join("a.keymap");
+        let other = repo.parent().unwrap().join("other").join("a.keymap");
+        assert_eq!(repo_rel(repo, inside.to_str().unwrap()).unwrap(), "config/a.keymap");
         assert_eq!(repo_rel(repo, "config/a.keymap").unwrap(), "config/a.keymap");
-        assert!(repo_rel(repo, "/r/other/a.keymap").is_err());
+        assert_eq!(repo_rel(repo, "./config/a.keymap").unwrap(), "config/a.keymap");
+        assert!(repo_rel(repo, other.to_str().unwrap()).is_err());
         assert!(repo_rel(repo, "../x").is_err());
         assert!(repo_rel(repo, "config/../../x").is_err());
+        // The repository itself is not a file to commit.
+        assert!(repo_rel(repo, ".").is_err());
+        assert!(repo_rel(repo, repo.to_str().unwrap()).is_err());
+        // Rooted on every system. On Windows these are not "absolute" and used to pass.
+        assert!(repo_rel(repo, "/r/other/a.keymap").is_err());
+        if cfg!(windows) {
+            assert!(repo_rel(repo, r"\r\other\a.keymap").is_err());
+            assert!(repo_rel(repo, "C:x").is_err());
+        }
     }
 
     #[test]
@@ -451,6 +617,100 @@ mod tests {
         assert_eq!(find_in_path("git.exe", Some(path)), None);
         assert_eq!(find_in_path("gh.exe", None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool that never finished used to hold its process and a thread for as long as the app ran.
+    #[test]
+    fn a_tool_that_does_not_finish_is_stopped_at_its_limit() {
+        let (bin, args) = if cfg!(windows) {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            (PathBuf::from(root).join("System32").join("PING.EXE"), vec!["-n", "20", "127.0.0.1"])
+        } else {
+            (PathBuf::from("/bin/sleep"), vec!["20"])
+        };
+        let started = Instant::now();
+        let error = run_within(&bin, &args, None, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5), "stopped at the limit, not when the tool ended");
+    }
+
+    /// The id of the process a test script left in `file`.
+    #[cfg(unix)]
+    fn pid_in(file: &Path) -> libc::pid_t {
+        std::fs::read_to_string(file).unwrap().trim().parse().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn gone_within(pid: libc::pid_t, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// Stopping `git push` used to leave `git-remote-https` (or `ssh`) running with the app's
+    /// output pipes open, and the threads reading them with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_tool_takes_what_it_started_with_it() {
+        let scratch = ScratchDir::new("uk-family-test");
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let pid_file = scratch.0.join("pid");
+        // The shell starts a second process, which inherits its output pipes, and waits for it.
+        let script = format!("/bin/sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let error = run_within(Path::new("/bin/sh"), &["-c", &script], None, Duration::from_secs(2)).unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(gone_within(pid_in(&pid_file), Duration::from_secs(5)), "what the tool started is stopped with it");
+    }
+
+    /// A tool that ended while something it started still holds its output must not look
+    /// unfinished until the time limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_ended_is_not_kept_waiting_by_what_it_left_running() {
+        let scratch = ScratchDir::new("uk-leftover-test");
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let pid_file = scratch.0.join("pid");
+        let script = format!("/bin/sleep 60 & echo $! > '{}'; echo done", pid_file.display());
+        let started = Instant::now();
+        let out = run_within(Path::new("/bin/sh"), &["-c", &script], None, Duration::from_secs(40));
+        // Close what the test opened, whatever the outcome.
+        unsafe { libc::kill(pid_in(&pid_file), libc::SIGKILL) };
+        assert_eq!(out.unwrap(), "done\n");
+        assert!(started.elapsed() < Duration::from_secs(20), "returned when the tool ended, not at the limit");
+    }
+
+    /// More output than a pipe holds must not block the tool: both pipes are read while it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_with_much_output_on_both_pipes_finishes() {
+        let script = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; exit 3";
+        let out = run_tool(Path::new("/bin/sh"), &["-c", script], None, Duration::from_secs(20)).unwrap();
+        assert!(!out.success);
+        assert_eq!((out.stdout.len(), out.stderr.len()), (300_000, 300_000));
+    }
+
+    #[test]
+    fn a_failing_tool_reports_its_error_output() {
+        let error = run_within(&git(), &["rev-parse", "--verify", "no-such-ref"], Some(&std::env::temp_dir()), LOCAL).unwrap_err();
+        assert!(!error.is_empty());
+        assert!(run_within(Path::new("no-such-tool-uk"), &[], None, LOCAL).is_err());
+    }
+
+    #[test]
+    fn scratch_folders_are_unique_and_removed_when_dropped() {
+        let (a, b) = (ScratchDir::new("uk-scratch-test"), ScratchDir::new("uk-scratch-test"));
+        assert_ne!(a.0, b.0);
+        std::fs::create_dir_all(a.0.join("nested")).unwrap();
+        std::fs::write(a.0.join("nested").join("left.uf2"), "x").unwrap();
+        let path = a.0.clone();
+        drop(a);
+        assert!(!path.exists(), "a dropped scratch folder is removed with its contents");
     }
 
     #[test]

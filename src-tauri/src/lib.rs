@@ -27,6 +27,7 @@ mod native_remapping;
 use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     tray::TrayIconBuilder,
+    webview::PageLoadEvent,
     Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -109,6 +110,16 @@ fn set_dirty(state: State<AppState>, dirty: bool) {
     *state.dirty.lock().unwrap() = dirty;
 }
 
+/// Bring the editor window back. Closing it only hides it, so the tray item, a click on the
+/// Dock icon and a second launch all end here.
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 /// The one way the app quits. macOS Cmd-Q normally calls `NSApp terminate:`
 /// directly, which tao does not intercept, so the app menu's Quit item is our
 /// own (with the Cmd+Q accelerator) and the tray Quit routes here too. With
@@ -118,6 +129,7 @@ fn set_dirty(state: State<AppState>, dirty: bool) {
 fn request_quit(app: &tauri::AppHandle) {
     let dirty = *app.state::<AppState>().dirty.lock().unwrap();
     if !dirty {
+        platform::announce_quit();
         layer_hud::hide_on_exit(app);
         native_remapping::stop_on_exit();
         app.exit(0);
@@ -139,6 +151,7 @@ fn request_quit(app: &tauri::AppHandle) {
         .show(move |confirmed| {
             if confirmed {
                 *handle.state::<AppState>().dirty.lock().unwrap() = false;
+                platform::announce_quit();
                 layer_hud::hide_on_exit(&handle);
                 native_remapping::stop_on_exit();
                 handle.exit(0);
@@ -312,6 +325,14 @@ fn install_app_menu(app: &mut tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Started at sign-in to keep the keyboard service's lease alive: no window.
+    let background = std::env::args().any(|arg| arg == "--native-background");
+    // Windows starts a new process for every launch. A second copy would add a second tray
+    // icon and a second heartbeat on the same keyboard service, so it asks the running copy
+    // to show its window and leaves.
+    if !platform::claim_single_instance(!background) {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -361,8 +382,17 @@ pub fn run() {
             newconfig::create_zmk_config,
             newconfig::push_initial_config
         ])
-        .setup(|app| {
+        // Bridge ids live only in the page that opened them: a page that loads afresh (a
+        // reload) can no longer close what the last one left open.
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Started) {
+                device::close_all();
+            }
+        })
+        .setup(move |app| {
             native_remapping::start_heartbeat(app.handle().clone());
+            let handle = app.handle().clone();
+            platform::on_second_launch(move || show_main_window(&handle));
             // ── Status-bar (menu-bar) item ──────────────────────────────────
             // Switching the laptop keyboard off is a macOS feature; the item
             // is simply absent elsewhere.
@@ -418,13 +448,7 @@ pub fn run() {
                             }
                         }
                     }
-                    "show_window" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show_window" => show_main_window(app),
                     "quit_app" => request_quit(app),
                     _ => {}
                 })
@@ -457,7 +481,7 @@ pub fn run() {
 
             // The native setup package registers the app for login so the
             // authenticated service lease remains alive without an editor window.
-            if std::env::args().any(|arg| arg == "--native-background") {
+            if background {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -484,8 +508,8 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app, event| {
-            if let RunEvent::ExitRequested { api, .. } = event {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, .. } => {
                 // Backstop for exit paths that bypass request_quit: never
                 // discard unsaved edits silently.
                 let dirty = *app.state::<AppState>().dirty.lock().unwrap();
@@ -494,10 +518,18 @@ pub fn run() {
                     request_quit(app);
                     return;
                 }
+                // From here on the app quits: a launch that arrives meanwhile waits and takes over.
+                platform::announce_quit();
                 // Never leave the user with a dead keyboard.
                 layer_hud::hide_on_exit(app);
                 native_remapping::stop_on_exit();
                 let _ = set_builtin_state(app, false);
+                device::close_all();
             }
+            // Closing the window only hides it, and macOS then does nothing by itself when
+            // the Dock icon is clicked: the app looked dead until the tray item was found.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show_main_window(app),
+            _ => {}
         });
 }
