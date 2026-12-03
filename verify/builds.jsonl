@@ -16,3 +16,9 @@
 {"build": "5531a294ad45", "commit": "7e2530ffe10b97255918a6cd79f92e641763014a", "event": "seen", "at": "2026-11-17T17:20:07Z"}
 {"build": "588792cd8fe1", "commit": "588792cd8fe11f2cbb54a5a0e4ba44b70d3c9e50", "event": "seen", "at": "2026-11-17T21:16:30Z"}
 {"build": "14070172b246", "commit": "14070172b24654f0f3e4a83f49aa703d3ad1232d", "event": "seen", "at": "2026-11-18T04:21:51Z"}
+{"build": "f53e0e7d3996", "commit": "f53e0e7d3996657ce983fb3001eef739e0022389", "event": "seen", "at": "2026-12-03T10:48:17Z"}
+{"build": "6cd3ae4e420b", "commit": "6cd3ae4e420b347e2e7f7164f6e8538eb0e2e3ed", "event": "seen", "at": "2026-12-03T10:57:27Z"}
+{"build": "ee94901c8629", "commit": "ee94901c86290bfab90d26c4c4983439326c8111", "event": "seen", "at": "2026-12-03T11:23:48Z"}
+{"build": "ee94901c8629", "commit": "ee94901c86290bfab90d26c4c4983439326c8111", "event": "gate-pass", "at": "2026-12-03T11:24:59Z"}
+{"build": "ef221bdf7016", "commit": "ef221bdf701660a78e1b6c02e63964f9652cc8e3", "event": "seen", "at": "2026-12-03T11:28:40Z"}
+{"build": "ef221bdf7016", "commit": "ef221bdf701660a78e1b6c02e63964f9652cc8e3", "event": "gate-pass", "at": "2026-12-03T11:34:59Z"}

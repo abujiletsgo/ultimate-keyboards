@@ -32,6 +32,9 @@ targets:
   zenbook:
     kind: other
     label: Tom's ASUS ZenBook (Win11 Home x64) over NetBird SSH, see ~/.claude/refs/windows-test-pc.md; desktop-session runs via Task Scheduler /IT
+  windows-ci:
+    kind: other
+    label: GitHub Actions windows-latest (x64) and windows-11-arm on the pushed commit, both Windows jobs of CI; read with scripts/check-windows-ci.sh
 
 # Optional: shared infrastructure whose change selects every row (a list), or
 # every row on the named targets (a mapping). Build scripts, signing, manifests.
@@ -410,3 +413,172 @@ checks:
     proof: 'bun prints 23 passed: valid key and a key from scripts/license-key.ts against the shipped public key pass; edited payload, flipped signature byte, other private key, wrong product, expired, missing fields and junk input are refused; canUse is true for all eight free features with no key and false for the four Pro ones until a key; the license code holds no fetch or seller URL. Settings > Pro rendered in the vite web build at 1100/768/390 px: locked, wrong key (plain reason), unlocked after reload (key re-checked from storage), Remove key. Not covered: Ed25519 in the macOS 13 WKWebView (needs Safari 17+ WebKit) is unchecked'
     affects: [src/lib/license/**, src/components/Settings/ProLicense.tsx, src/components/Settings.tsx, scripts/license-key.ts]
     added: 2026-11-17 KE-60 sandbox license keys (no vendor, no checkout)
+
+  - id: IDLE-1
+    area: laptop-keys
+    check: 'With nothing to do, the Mac keyboard helper sleeps: under 25 wake-ups a second in test mode, and a key event, a request or a driver change still ends its wait at once'
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)/native/service" && cargo build --locked -q && python3 tests/idle_wakeups.py target/debug/ultimate-keyboards-remapper && target/debug/ultimate-keyboards-remapper --self-test'''
+    proof: 'idle_wakeups.py prints the measured rate (1.8 a second on 2026-12-03; the helper built from 13aa702 fails it at about 230); --self-test passes only if a mach-port source and the wake source each end a 2 s wait within 500 ms. Not covered: key capture on a real Mac (HANDS rows)'
+    affects: [native/service/src/**, native/service/bridge/native.cpp, native/service/tests/idle_wakeups.py]
+    added: '2026-12-03 bug: the Mac keyboard helper polled its run loop every 3 ms whether or not remapping was on: about 270 wake-ups a second for as long as the Mac was on (28 minutes of CPU in under three days on the installed helper)'
+    why:
+      cause: 'native/service/src/main.rs: the main loop called uk_pump with a 3 ms cap on every pass and polled its request channel, so the helper woke about 270 times a second with remapping on or off'
+      made_by: '385fe64 (2026-10-25, standalone native MacBook remapping preview): a short poll was the simple way to serve IPC, engine timers and HID from one thread, and no wake-up path from the IPC thread existed'
+      missed_by: 'no check measured the idle helper: the tests prove behaviour (self-test, IPC smoke, sleep and stall), never cost; the installed helper showed 28 minutes of CPU in under three days and nothing looked at it'
+      class: polling loop where an event wait belongs (idle cost nobody measures)
+      prevention: tests/idle_wakeups.py runs in CI and fails any helper over 25 wake-ups a second (the old one fails at about 230); the loop takes its wait from next_due and idle_wait, so a new deadline has to be added there to be served at all
+      sweep: 'same repo: the Windows service worker, watchdog and hook timer had the same shape (IDLE-2); the app serial reader spun on end of file (DEVICE-1); the scroll event tap stayed enabled while the engine was off (fixed, no row: a fresh build has no Accessibility). Other projects: not swept'
+
+  - id: IDLE-2
+    area: windows-remap
+    check: 'With remapping off the Windows keyboard service sleeps: the watchdog waits until a hook is installed, the worker waits for the next deadline (engine timer, lease end, restart) and is woken by any request that makes something due sooner, and the hook thread runs its timer only while a hook is installed'
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)/native/service-win" && cargo test --locked -q --lib --test service'''
+    proof: 'cargo prints 21 unit and 18 service tests passed: the watchdog blocks while disarmed and wakes when armed; next_due is the lease end or the restart, whichever is first; only an earlier deadline wakes the worker. Not covered on the host: the Win32 threads themselves; they are measured on real Windows in row WIN-SERVICE-CI-1'
+    affects: [native/service-win/src/**]
+    added: '2026-12-03 bug: the Windows keyboard service woke four times a second in its worker and watchdog and ten times a second in its hook thread, with remapping off, for as long as the user was signed in'
+    why:
+      cause: 'native/service-win/src/win/mod.rs: the worker and the watchdog each slept 250 ms in a loop whether or not a hook was installed, and the hook thread kept a 100 ms timer for the watchdog with no hook to watch'
+      made_by: 'b52331b (2026-11-15, Windows remapper service): fixed-interval loops were the first working shape for the fail-open watchdog, and remapping off was never treated as a state of its own'
+      missed_by: tests cover the service core against a fake host and the ZenBook e2e covers typing; nothing measures the service while idle, and these threads live in the Windows-only module the Mac never runs
+      class: polling loop where an event wait belongs (idle cost nobody measures)
+      prevention: 'the waits are derived, each with a test on any OS: Beats::wait_armed blocks until a hook exists, the worker sleeps to Service::next_due, and a pipe request wakes it when due_sooner says the deadline moved closer. tests/real_service_windows.rs measures the real binary on both Windows runners (row WIN-SERVICE-CI-1)'
+      sweep: 'same repo: the Mac helper loop (IDLE-1) and the app serial reader (DEVICE-1). Other projects: not swept'
+
+  - id: HOOK-START-1
+    area: windows-remap
+    check: 'When Windows starts the keyboard hook only after the service stopped waiting for it, the hook is taken down and never counted as running: the status cannot say remapping is on while no hook is installed'
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)/native/service-win" && cargo test --locked -q --lib guard::tests'''
+    proof: 'guard::tests pass: a hook that starts after the asker gave up is never recorded and the hook thread is told to take it down; the next asker is not handed the old request; askers take turns; a failed start reaches the asker. Not covered: the race on real Windows (it needs SetWindowsHookExW to take over 2 s)'
+    affects: [native/service-win/src/guard.rs, native/service-win/src/win/hook.rs]
+    added: '2026-12-03 bug: a retry right after a timed-out hook install could be told the hook was running while the hook thread was about to remove it: status running, no hook, watchdog asleep (found in review before any release)'
+    why:
+      cause: 'native/service-win/src/win/hook.rs: the hook thread recorded a new hook before it knew whether the asker was still waiting, and install() returned Ok whenever a hook was recorded; after a timed-out install, a retry could see the late hook in the moment before the hook thread removed it'
+      made_by: b52331b wrote install with a plain reply channel; the first fix in this change (clear the reply slot, remove a late hook) closed the leaked hook but left that window open
+      missed_by: the Win32 hook thread has no test off Windows and the window needs SetWindowsHookExW to take over 2 s; the independent review of the diff found it by reading
+      class: check-then-act across threads (state published before it is known who owns it)
+      prevention: 'structural: a hook is recorded only through InstallRequests::finish, under the same lock the asker gives up under, so a hook nobody waits for cannot be recorded; guard::tests cover the late hook, the next asker and turn-taking on any OS'
+      sweep: 'native/service-win: remove() and the watchdog only read the recorded hook; pipe and helper client counts are drop guards, not flags; the review of the whole service diff found no other publish-before-reply hand-over. The Mac helper has no install hand-over'
+
+  - id: DEVICE-1
+    area: devices
+    check: Reloading the page or quitting the app closes every keyboard connection (serial and HID); a reader whose page is gone reports nothing more; a serial port that only reports end of file is given up instead of keeping one core busy; a port that is just closing can be opened again at once
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)" && cargo test --manifest-path src-tauri/Cargo.toml --lib -q device::tests'''
+    proof: 'cargo prints the device tests passed: take_all empties the table; the reader stops after 20 empty reads in a row, passes bytes on, and stops when asked; a forgotten reader reports neither bytes nor its end. Not covered: a real keyboard on a reloaded page (needs the app and a ZMK Studio or Vial keyboard)'
+    affects: [src-tauri/src/device.rs, src-tauri/src/lib.rs, src/lib/device/**]
+    added: '2026-12-03 bug: bridge ids lived only in the page, so a reload left serial ports open with their readers polling (the next open was refused as already open) and lost HID handles filled the table of 8 until the app was restarted'
+    why:
+      cause: src-tauri/src/device.rs kept serial and HID connections in process-wide tables keyed by ids only the page knew; nothing closed them when the page went away or the app quit, and the serial reader retried an empty read at once
+      made_by: '0716f02 (2026-09-25, Phase 7 device layer): open and close were written as a pair the page always calls; the page was assumed to live as long as the process'
+      missed_by: tests covered the id table and the path checks; no test reloads a page with a connection open, and QA never reloaded mid-connection or unplugged a keyboard that then reported end of file
+      class: resource held on behalf of a shorter-lived owner (the page) with no release when the owner goes
+      prevention: lib.rs closes every bridge on PageLoadEvent::Started and on exit; device::tests cover take_all, the empty-read cut-off and the reader whose page is gone; PluggedIn closes a HID handle whose card went away mid-read
+      sweep: 'same repo: the firmware build kept in a component (BUILD-TAB-1), the Settings listener (MEMORY-1), child processes in build.rs (TOOLS-1) and native_remapping/macos.rs (collected now). Other projects: not swept'
+
+  - id: TOOLS-1
+    area: build
+    check: A git or gh step that does not finish is stopped at its time limit together with everything it started (git-remote-https, ssh, the real git behind the Windows launcher) and the Build panel says so; a tool that has ended is not held up by a helper it left running; a firmware download replaces the stored build only after it succeeded; only plain file names inside the repository can be committed
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)" && cargo test --manifest-path src-tauri/Cargo.toml --lib -q build::tests'''
+    proof: 'cargo prints the build tests passed: a 20 s tool is stopped at 300 ms; the process a stopped tool had started is gone (the test fails without the process-group kill); a tool that ended returns its output while a process it left holds the pipe; scratch folders are removed; rooted paths and "." are refused. The Windows job (stopping_a_tool_stops_what_it_started) and the Windows path forms run on Windows CI only'
+    affects: [src-tauri/src/build.rs, src-tauri/src/platform/**, src-tauri/src/newconfig.rs]
+    added: '2026-12-03 bug: git and gh ran with no time limit: a push or download on a dead connection kept its process and a thread for as long as the app ran and left the Build panel busy for good'
+    why:
+      cause: src-tauri/src/build.rs ran git and gh with Command::output(), which waits with no limit; the first fix killed only the process it had started, and what that process starts (git-remote-https, ssh, the real git behind the Git for Windows launcher) kept the output pipes and their reader threads open
+      made_by: d39b4f8 (2026-09-24, Phase 4 build panel) for the missing limit; the first version of this change for the single-process kill
+      missed_by: tests ran git against local repositories that always answer; no test used a tool that hangs or one that starts another process; the independent review found the second half
+      class: unbounded wait on an external process, and stopping a process without what it started
+      prevention: every git and gh run goes through run_tool with a limit and a ToolFamily (process group on the Mac, job on Windows); build::tests stop a hanging tool, check that what it started is gone (the test fails without the group kill) and that a finished tool is not held by a leftover; the Windows job has its own test on CI
+      sweep: 'src-tauri: curl in device.rs has --max-time; open, codesign and hidutil calls are local and short; the Windows service start drops its handle at once; newconfig.rs goes through run. Other projects: not swept'
+
+  - id: BUILD-TAB-1
+    area: build
+    check: A firmware build that is running stays running and visible when you open another tab and come back; Build cannot be started twice for the same config; a failed build shows its reason until the next build or Refresh; coming back to the tab draws what was already read, not placeholders
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)" && bun test tests/buildJobs.test.ts tests/buildFlow.test.ts && PLAYWRIGHT_MODULE=${PLAYWRIGHT_MODULE:-/Volumes/Work/capture-ui-tools/node_modules/playwright/index.mjs} node tests/visual/build-panel.mjs 1>&2'''
+    proof: 'bun prints 10 passed (one build per config, the kept reason, how a run ended reads as a sentence). build-panel.mjs prints "build tab: 2 widths passed": in a browser, inside the real keyboard screen with mocked IPC at 800 and 1280 px, a running build is still shown after Keymap and back, Build and Refresh stay disabled and one push was made; a build that failed while another tab was open, and one that failed with the tab open, show "The build for bbbbbbb failed…" after the refresh; a passing build offers both uf2 files. Every read of the repo and of GitHub takes 150 ms in the fixture: the first visit shows placeholders (so the check can see one), and no placeholder is visible on the way back to the tab, with a build running and after a failed one. The same script fails on the panel from 13aa702 at the first tab switch. Not covered: a real GitHub build in the packaged app'
+    affects: [src/lib/buildJobs.ts, src/components/Keyboard/BuildPanel.tsx, src/components/Keyboard/KeyboardSection.tsx, src/lib/buildFlow.ts, tests/visual/build-panel*]
+    added: '2026-12-03 bug: the Build tab kept its running build in the component: another tab lost it and offered Build again, and a failed build showed no error because the refresh that followed cleared it'
+    why:
+      cause: BuildPanel held the running build, its step and its error in component state; KeyboardSection renders the panel only while the Build tab is open, so leaving the tab dropped them, and refresh() cleared the error in the same render batch that set it
+      made_by: 'd39b4f8 (2026-09-24, Phase 4 build panel): a long-running job was kept in the component that happened to show it'
+      missed_by: no test rendered a failing build or a tab switch during a build; the builds tried in QA were short and passed
+      class: long-running work owned by a view (its state dies with the component)
+      prevention: 'the job lives in src/lib/buildJobs.ts and the panel only reads it; tests/buildJobs.test.ts covers one build per config, the kept error and the stable snapshot; tests/visual/build-panel.mjs switches tabs during a build and fails a build on the rendered screen. Gap: no real GitHub build in the packaged app'
+      sweep: 'same repo: the PluggedIn device read (handle closed when the card goes away, fixed here). Flashing and QmkBuildPanel keep their state in components and were not moved: not swept beyond BuildPanel'
+
+  - id: MEMORY-1
+    area: keymap
+    check: 'Editing a keymap does not grow memory: every devicetree the keymap and behaviors code parses is freed again, with what the edit needs copied out first; a Settings listener that arrives after its screen closed is dropped at once'
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)" && bun test tests/dtTrees.test.ts tests/untilStopped.test.ts'''
+    proof: 'bun prints 5 passed: 15 trees made and 15 freed across parse, layer, combo and behavior edits, and the edits still give the right text after the trees are gone; a late subscription is unsubscribed once'
+    affects: [src/lib/dt/**, src/lib/untilStopped.ts, src/components/Settings.tsx]
+    added: '2026-12-03 bug: every keymap edit parsed the devicetree again and left the tree to the garbage collector, which cannot see the WASM memory behind it, so that memory only grew while the app stayed open'
+    why:
+      cause: 'src/lib/dt: parseDevicetree returned a web-tree-sitter Tree that nobody deleted; its memory is in the WASM heap, which the garbage collector cannot see, and every edit parses the whole file again'
+      made_by: '69ac072 (2026-09-24, Phase 2 devicetree parser): the tree was treated like a plain JS object'
+      missed_by: tests check the text an edit produces, not what it leaves allocated; the growth is slow and invisible in a short session
+      class: manually released memory behind a garbage-collected handle
+      prevention: withDevicetree is the one way the app gets a tree and frees it on every way out; Parsed carries plain spans, not nodes; tests/dtTrees.test.ts counts trees made and freed and checks the edits after the trees are gone
+      sweep: 'same repo: keymap.ts and behaviors.ts are the only app code that parses a tree, both through withDevicetree; tests/pointing.test.ts calls parseDevicetree directly (test only). The primary checkout holds uncommitted pointing work that this change did not read. Other projects: not swept'
+
+  - id: INSTANCE-1
+    area: windows
+    check: On Windows, starting the app while it already runs brings the running copy to the front and starts no second copy (one tray icon, one heartbeat); the sign-in entry stays quiet; a launch during a restart or a slow quit waits for the old copy and takes over
+    targets: [windows-ci, zenbook]
+    how: 'agent: {target} windows-ci: scripts/check-windows-ci.sh --wait on the pushed commit (both Windows jobs run windows_instance_tests). zenbook: with the installed app running and its window closed, start it again from the Start menu; the window comes forward and Task Manager shows one Ultimate Keyboards'
+    proof: 'windows-ci: the run URL with both Windows jobs green. zenbook: screenshot of the window in front and one process in Task Manager'
+    affects: [src-tauri/src/platform/windows.rs, src-tauri/src/lib.rs]
+    added: '2026-12-03 bug: every launch on Windows started a whole second app: another tray icon and another heartbeat on the same keyboard service'
+    why:
+      cause: 'the Windows build had no claim to be the one running copy: every launch (Start menu, the sign-in entry, the installer run-now) ran the whole app'
+      made_by: '7c2626d (2026-11-15, KE-70 Windows build): macOS gives one running copy for free, so the app never had the code and the port did not add it'
+      missed_by: Windows QA started the app once per session; CI builds and runs unit tests; no row asked what a second launch does
+      class: platform guarantee assumed on the other platform
+      prevention: platform::claim_single_instance runs first in run(); windows_instance_tests cover a second launch, the hand-over and a copy that says it is quitting, on both Windows runners
+      sweep: 'other Mac-only assumptions fixed in this change: Dock reopen (REOPEN-1), the git launcher and rooted paths on Windows (TOOLS-1). A full list of what the Windows build inherits from macOS behaviour was not made'
+
+  - id: REOPEN-1
+    area: mac-app
+    check: On the Mac, clicking the Dock icon (or opening the app again) shows the window after it was closed to the tray
+    targets: [mac-app]
+    how: 'agent: on {target}: open the fresh build, close its window, open the app again with open <path to the .app>; the window is on screen again (CGWindowList shows a normal window owned by the app)'
+    proof: window list before the close, after it and after the reopen, from the named build
+    affects: [src-tauri/src/lib.rs]
+    added: '2026-12-03 bug: closing the window only hid it and macOS did nothing when the Dock icon was clicked, so the app looked dead until the tray item was found'
+    why:
+      cause: lib.rs hides the window on close and handled no RunEvent::Reopen; AppKit does nothing by itself when the Dock icon of an app with no visible window is clicked and the app says it handled it
+      made_by: 6e35415 (2026-07-05 baseline) added hide-on-close with the tray item as the only way back
+      missed_by: QA reopened the window from the tray item; nobody clicked the Dock icon with the window closed, and no row covered it
+      class: hidden state with a single way back
+      prevention: RunEvent::Reopen shows the window through the same show_main_window the tray and a second Windows launch use; REOPEN-1 asks for the window list on a fresh build
+      sweep: 'Windows: a second launch is the equivalent gesture and now shows the window (INSTANCE-1)'
+
+  - id: QUIT-KEEPS-1
+    area: mac-app
+    check: Quitting the app on a Mac leaves the laptop keyboard's key mapping and Karabiner's "disable built-in keyboard" switch alone unless this app switched the keyboard off; a keyboard this app switched off is switched back on at quit as before
+    targets: [host]
+    how: 'auto: sh -c ''cd "$(git rev-parse --show-toplevel)" && cargo test --manifest-path src-tauri/Cargo.toml --lib -q builtin_'''
+    proof: 'cargo prints 6 tests passed: quitting leaves alone a keyboard this app never switched off; it switches the keyboard back on when it was switched off in this run, when an earlier run left its marker, when the keyboard shows our mapping and when hidutil cannot say; the listing reader tells our mapping from the user''s own and from none; hidutil answers the question on this Mac. Not covered: a real switch-off and quit on a MacBook (it mutes the keyboard in use), and a quit with a hand-made hidutil mapping in place'
+    affects: [src-tauri/src/lib.rs, src-tauri/src/platform/macos.rs]
+    added: '2026-12-03 bug: every quit cleared the key mapping of the built-in keyboard and set Karabiner''s "disable built-in keyboard" switch to off for every external keyboard, also when the app had never switched the keyboard off, so a hand-made Caps Lock mapping or a Karabiner setting was gone after each quit'
+    why:
+      cause: 'lib.rs ran set_builtin_state(app, false) on every exit; that runs hidutil --set {"UserKeyMapping":[]} on the built-in keyboard and rewrites karabiner.json, whoever had set them'
+      made_by: '6e35415 (2026-07-05 baseline): the restore was written as a fail-safe against a dead keyboard and ran without asking whether this app had switched anything off'
+      missed_by: platform/macos.rs had no tests; QA machines had no hand-made hidutil mapping and no Karabiner switch set, so a quit changed nothing anyone could see
+      class: an undo that runs without checking ownership (a restore that resets state the app never set)
+      prevention: 'restore_needed in lib.rs: the restore runs only when this app switched the keyboard off, an earlier run left its marker, hidutil shows our mapping, or hidutil cannot say; builtin_restore_tests and builtin_keyboard_tests cover each case'
+      sweep: 'same repo: Windows has no such switch (platform/windows.rs restores nothing); the Mac helper''s stop releases only the devices it seized; stop_on_exit sends disable to our own service only. Other projects: not swept'
+
+  - id: WIN-SERVICE-CI-1
+    area: windows-remap
+    check: 'On real Windows, x64 and ARM64, on every push: the idle keyboard service does not run (its quietest second costs next to no CPU), 300 requests leave its handle count where it was, a same-user client may change remapping, and on x64 the default layout types right end to end (home-row mods, the three combos, fast typing, plain keys again after Stop)'
+    targets: [windows-ci]
+    how: 'agent: {target}: scripts/check-windows-ci.sh --wait on the pushed commit, then read the two Windows job logs for the lines "idle service: CPU cycles…" and "service handles: … before 300 requests, … after", and the uk-remapper-e2e-result artifacts'
+    proof: 'the run URL with both Windows jobs green; the measured cycles and handle counts from both runners; e2e-result.json ok=true with 10 of 10 cases. Measured 2026-12-03: 0 CPU cycles in every idle second on both runners (the service from 13aa702: 2.1 to 2.8 million a second, and the same test fails on it); handles 155 and 155 on x64, 146 and 146 on ARM64. Not covered: a physical keyboard (HANDS rows, ZenBook), and end-to-end typing on ARM64: that runner keeps Windows shell apps in front and the script refuses to send keys, so it runs on x64 only'
+    affects: [native/service-win/**, native/engine/src/**, .github/workflows/ci.yml]
+    added: 2026-12-03 the real Windows service was only ever started by hand on the ZenBook; both hosted runners now start it on every push

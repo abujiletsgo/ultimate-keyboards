@@ -1,0 +1,4 @@
+# 3ee9970bb787 renames native/service-win/tests/pipe_auth_windows.rs to real_service_windows.rs. The same-user
+# authorization test moved with it unchanged in what it checks, and two tests of the real binary were added
+# (idle cost, handle count).
+WIN-SERVICE-CI-1: {kept: "native/service-win/tests/real_service_windows.rs:same_user_client_is_authorized_over_the_real_pipe + passes on windows-latest and windows-11-arm (CI run 47087982435 on the branch; the landing run is cited in the row's result)"}
