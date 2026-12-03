@@ -110,6 +110,14 @@ fn set_dirty(state: State<AppState>, dirty: bool) {
     *state.dirty.lock().unwrap() = dirty;
 }
 
+/// Whether quitting has to switch the laptop keyboard back on. Switching it back clears the
+/// built-in keyboard's key mapping and Karabiner's switch for it, and either can be the user's
+/// own. So it happens only when this app switched the keyboard off (in this run, or in a run
+/// that left its marker), when the keyboard itself shows our mapping, or when it cannot be asked.
+fn restore_needed(disabled: bool, marker: bool, muted: impl FnOnce() -> Option<bool>) -> bool {
+    disabled || marker || muted() != Some(false)
+}
+
 /// Bring the editor window back. Closing it only hides it, so the tray item, a click on the
 /// Dock icon and a second launch all end here.
 fn show_main_window(app: &tauri::AppHandle) {
@@ -247,6 +255,26 @@ mod windows_client_tests {
             "Windows build is wired to the stand-in: {}",
             status.message
         );
+    }
+}
+
+#[cfg(test)]
+mod builtin_restore_tests {
+    use super::restore_needed;
+
+    #[test]
+    fn quitting_leaves_a_keyboard_alone_that_this_app_never_switched_off() {
+        assert!(!restore_needed(false, false, || Some(false)));
+    }
+
+    #[test]
+    fn quitting_switches_the_keyboard_back_on_whenever_this_app_may_have_switched_it_off() {
+        // Switched off in this run, or by a run that left its marker: the keyboard is not asked.
+        assert!(restore_needed(true, false, || unreachable!()));
+        assert!(restore_needed(false, true, || unreachable!()));
+        // The keyboard shows our mapping, or cannot be asked.
+        assert!(restore_needed(false, false, || Some(true)));
+        assert!(restore_needed(false, false, || None));
     }
 }
 
@@ -520,10 +548,15 @@ pub fn run() {
                 }
                 // From here on the app quits: a launch that arrives meanwhile waits and takes over.
                 platform::announce_quit();
-                // Never leave the user with a dead keyboard.
+                // Never leave the user with a dead keyboard, and never undo a setting that is
+                // not ours (see `restore_needed`).
                 layer_hud::hide_on_exit(app);
                 native_remapping::stop_on_exit();
-                let _ = set_builtin_state(app, false);
+                let state = app.state::<AppState>();
+                let disabled = *state.builtin_disabled.lock().unwrap();
+                if restore_needed(disabled, state.disabled_marker.exists(), platform::builtin_keyboard_muted) {
+                    let _ = set_builtin_state(app, false);
+                }
                 device::close_all();
             }
             // Closing the window only hides it, and macOS then does nothing by itself when

@@ -27,6 +27,11 @@ pub fn set_builtin_keyboard(disabled: bool) -> Result<(), String> {
     }
 }
 
+/// Nothing switches the laptop keyboard off on Windows (see `set_builtin_keyboard`).
+pub fn builtin_keyboard_muted() -> Option<bool> {
+    Some(false)
+}
+
 /// Exporting rules for another remapper is a Mac-only feature.
 pub fn install_karabiner_rules(_title: &str, _json: &str) -> Result<String, String> {
     Err("Exporting rules for another remapper is not available on Windows.".into())

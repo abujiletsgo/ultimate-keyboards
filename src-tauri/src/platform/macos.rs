@@ -6,6 +6,11 @@ use std::process::Command;
 /// string is the same across Intel and Apple-Silicon MacBooks.
 const BUILTIN_KEYBOARD_MATCH: &str = r#"{"Product":"Apple Internal Keyboard / Trackpad"}"#;
 
+/// HID usages are written as page and usage in one number; 7 is the keyboard page.
+const KEYBOARD_PAGE: u64 = 0x7_0000_0000;
+/// The reserved usage every key of a switched-off keyboard is mapped to; the system ignores it.
+const RESERVED_USAGE: u64 = KEYBOARD_PAGE + 0xFF;
+
 /// Build the `hidutil` `UserKeyMapping` payload. When disabling, every keyboard
 /// usage in the standard range (0x04–0xE7) is remapped to the reserved usage
 /// 0xFF, which the system ignores — effectively muting the device. An empty
@@ -14,8 +19,6 @@ fn key_mapping_payload(disabled: bool) -> String {
     if !disabled {
         return r#"{"UserKeyMapping":[]}"#.to_string();
     }
-    const KEYBOARD_PAGE: u64 = 0x7_0000_0000;
-    const RESERVED_USAGE: u64 = KEYBOARD_PAGE + 0xFF;
     let entries: Vec<String> = (0x04u64..=0xE7u64)
         .map(|usage| {
             format!(
@@ -51,6 +54,24 @@ fn run_hidutil(disabled: bool) -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+/// Whether a `hidutil --get UserKeyMapping` listing shows this app's switch-off mapping: keys
+/// mapped to the reserved usage. A mapping the user made (Caps Lock to Escape, say) never
+/// names that usage.
+fn shows_switch_off(listing: &str) -> bool {
+    let listing = listing.to_ascii_lowercase();
+    listing.contains(&RESERVED_USAGE.to_string()) || listing.contains(&format!("{RESERVED_USAGE:#x}"))
+}
+
+/// Whether the built-in keyboard carries this app's switch-off mapping right now; `None` when
+/// `hidutil` cannot say. Reads only.
+pub fn builtin_keyboard_muted() -> Option<bool> {
+    let output = Command::new("/usr/bin/hidutil")
+        .args(["property", "--matching", BUILTIN_KEYBOARD_MATCH, "--get", "UserKeyMapping"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| shows_switch_off(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Karabiner-Elements (if installed) seizes keyboards itself, so a plain
@@ -223,4 +244,51 @@ pub(super) fn open_url_os(url: &str) -> Result<(), String> {
 /// Open System Settings at Privacy & Security › Accessibility. Fixed URL, no input.
 pub fn open_accessibility_settings() -> Result<(), String> {
     open_with_system("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+}
+
+#[cfg(test)]
+mod builtin_keyboard_tests {
+    use super::*;
+
+    /// What `hidutil property --matching … --get UserKeyMapping` printed on a MacBook with
+    /// nothing mapped (macOS 26.5, 2026-12-03).
+    const NOTHING_MAPPED: &str = "RegistryID  Key                   Value\n\
+        100000b0d   UserKeyMapping   (null)\n\
+        100000b1e   UserKeyMapping   (null)\n";
+
+    /// One mapping as `hidutil` lists it: the two usages, in decimal.
+    fn listed(src: u64, dst: u64) -> String {
+        format!(
+            "RegistryID  Key                   Value\n\
+             100000b0d   UserKeyMapping   (\n        {{\n        \
+             HIDKeyboardModifierMappingDst = {dst};\n        \
+             HIDKeyboardModifierMappingSrc = {src};\n    }}\n)\n"
+        )
+    }
+
+    #[test]
+    fn a_keyboard_with_nothing_mapped_is_not_switched_off() {
+        assert!(!shows_switch_off(NOTHING_MAPPED));
+        assert!(!shows_switch_off(""));
+    }
+
+    #[test]
+    fn the_users_own_mapping_is_not_ours() {
+        // Caps Lock (0x39) to Escape (0x29), the usual hand-made mapping.
+        assert!(!shows_switch_off(&listed(KEYBOARD_PAGE + 0x39, KEYBOARD_PAGE + 0x29)));
+    }
+
+    #[test]
+    fn our_switch_off_mapping_is_recognised() {
+        // What this app sets names the reserved usage for every key, and only then.
+        assert!(key_mapping_payload(true).contains(&RESERVED_USAGE.to_string()));
+        assert!(!key_mapping_payload(false).contains(&RESERVED_USAGE.to_string()));
+        assert!(shows_switch_off(&listed(KEYBOARD_PAGE + 0x04, RESERVED_USAGE)));
+        assert!(shows_switch_off("HIDKeyboardModifierMappingDst = 0x7000000FF;"));
+    }
+
+    #[test]
+    fn this_mac_can_say_whether_its_keyboard_is_switched_off() {
+        assert!(builtin_keyboard_muted().is_some());
+    }
 }
