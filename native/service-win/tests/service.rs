@@ -1,7 +1,18 @@
 //! The service core against a fake host: no Windows needed.
 use std::sync::{Arc, Mutex};
 use uk_remapper_win::proto::{parse_request, Response};
-use uk_remapper_win::service::{check_windows_build, Host, KeyAction, Service, LEASE_MS};
+use uk_remapper_win::service::{check_windows_build, due_sooner, Host, KeyAction, Service, LEASE_MS, RESTART_DELAY_MS};
+
+/// The worker sleeps until the deadline it last saw; only an earlier one needs to wake it.
+#[test]
+fn only_a_deadline_that_moved_closer_wakes_the_worker() {
+    assert!(due_sooner(None, Some(5)), "the first deadline");
+    assert!(due_sooner(Some(9), Some(5)), "an earlier one");
+    assert!(!due_sooner(Some(5), Some(9)), "a lease that was extended");
+    assert!(!due_sooner(Some(5), Some(5)));
+    assert!(!due_sooner(Some(5), None));
+    assert!(!due_sooner(None, None));
+}
 
 #[derive(Default)]
 struct Log {
@@ -183,6 +194,28 @@ fn lease_expiry_fails_open() {
     s.tick(LEASE_MS + 1);
     assert!(!s.status().enabled && !host.hooked());
     assert_eq!(host.sent(), [(ESC, false)]);
+}
+
+#[test]
+fn nothing_is_due_while_remapping_is_off_then_only_the_lease_or_a_restart() {
+    let mut s = Service::new(Fake::default(), None, false);
+    assert_eq!(s.next_due(), None, "off: the worker may sleep until it is woken");
+    assert!(call(&mut s, &req("apply", Some(false), true), true, 0).ok);
+    assert_eq!(s.next_due(), None);
+    assert!(call(&mut s, &req("apply", Some(true), true), true, 100).ok);
+    assert_eq!(s.next_due(), Some(100 + LEASE_MS + 1));
+    assert!(call(&mut s, &req("status", None, false), true, 3100).ok);
+    let due = s.next_due().unwrap();
+    assert_eq!(due, 3100 + LEASE_MS + 1);
+    // The reported time is the first moment tick() gives the lease up.
+    s.tick(due - 1);
+    assert!(s.status().enabled);
+    s.tick(due);
+    assert!(!s.status().enabled);
+    assert_eq!(s.next_due(), None);
+    assert!(call(&mut s, &req("restart", None, false), true, 20_000).ok);
+    assert_eq!(s.next_due(), Some(20_000 + RESTART_DELAY_MS));
+    assert!(s.restart_due(s.next_due().unwrap()));
 }
 
 #[test]

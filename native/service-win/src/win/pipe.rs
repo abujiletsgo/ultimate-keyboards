@@ -193,7 +193,7 @@ fn serve_client(sh: &Shared, mut conn: Conn, ours: &UserSid) {
     let authorized = client_is_same_user(conn.pipe, ours);
     let response = {
         let mut svc = sh.svc.lock().unwrap_or_else(|e| e.into_inner());
-        let before = svc.state_seq();
+        let (before, due_before) = (svc.state_seq(), svc.next_due());
         if let Ok(ref req) = request {
             if req.command == "watch" && req.since == Some(before) && !svc.restart_due(now_ms()) {
                 let _ = svc.handle(Ok(crate::proto::Request {
@@ -211,8 +211,12 @@ fn serve_client(sh: &Shared, mut conn: Conn, ours: &UserSid) {
                 crate::proto::Response { ok: true, status: svc.status(), error: None }
             } else {
                 let resp = svc.handle(request, authorized, now_ms());
-                if svc.state_seq() != before {
-                    sh.state_cv.notify_all();
+                // Watchers get the new state, and the worker recomputes what is due next (it
+                // sleeps without a time-out while remapping is off). The deadline is compared
+                // by itself, so a request that makes something due wakes the worker whether or
+                // not it also changed the state.
+                if svc.state_seq() != before || crate::service::due_sooner(due_before, svc.next_due()) {
+                    sh.wake();
                 }
                 resp
             }
@@ -227,6 +231,15 @@ fn serve_client(sh: &Shared, mut conn: Conn, ours: &UserSid) {
     }
 }
 
+/// One of the `MAX_CLIENTS` slots. Dropping it returns the slot, however the client thread ends.
+struct ClientSlot(std::sync::Arc<AtomicUsize>);
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
 /// Creates the first pipe instance (so a second service fails loudly) and accepts clients forever.
 pub fn start(name: &str) -> Result<(), String> {
     let ours = UserSid::current_process().ok_or("cannot read the current user")?;
@@ -237,6 +250,7 @@ pub fn start(name: &str) -> Result<(), String> {
         .spawn(move || {
             let clients = std::sync::Arc::new(AtomicUsize::new(0));
             let ours = std::sync::Arc::new(ours);
+            let mut failures = 0u32;
             loop {
                 let pipe = next as HANDLE;
                 let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -261,21 +275,24 @@ pub fn start(name: &str) -> Result<(), String> {
                     }
                 };
                 let conn = Conn { pipe, event, deadline: Instant::now() + IO_TIMEOUT };
+                // One failed accept is a client that left early. A run of them must not spin.
+                failures = if ok { 0 } else { failures + 1 };
+                if failures > 3 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 if !ok || clients.load(SeqCst) >= MAX_CLIENTS {
                     drop(conn);
                     continue;
                 }
                 clients.fetch_add(1, SeqCst);
-                let (done, ours) = (clients.clone(), ours.clone());
-                let handle = std::thread::Builder::new().spawn(move || {
+                let (slot, ours) = (ClientSlot(clients.clone()), ours.clone());
+                // A failed spawn drops the closure: the connection closes and the slot is returned.
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _slot = slot;
                     if let Some(sh) = shared() {
                         serve_client(sh, conn, &ours);
                     }
-                    done.fetch_sub(1, SeqCst);
                 });
-                if handle.is_err() {
-                    clients.fetch_sub(1, SeqCst);
-                }
             }
         })
         .map_err(|e| e.to_string())?;

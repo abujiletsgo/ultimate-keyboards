@@ -80,6 +80,8 @@ fn emergency_release(sh: &Shared) {
 fn watchdog(sh: Arc<Shared>) {
     let mut guard = Guard::default();
     loop {
+        // No hook, nothing to judge: sleep until one is installed instead of polling.
+        sh.beats.wait_armed();
         std::thread::sleep(Duration::from_millis(100));
         match guard.check(&sh.beats, now_ms()) {
             Verdict::Healthy => {}
@@ -104,16 +106,24 @@ fn worker(sh: Arc<Shared>) {
                 std::process::exit(0);
             }
             let before = svc.state_seq();
-            let res = (svc.tick(now), svc.take_save());
+            let engine_due = svc.tick(now);
+            let next = [engine_due, svc.next_due()].into_iter().flatten().min();
+            let res = (next, svc.take_save());
             if svc.state_seq() != before {
                 sh.state_cv.notify_all();
             }
             res
         };
         flush(save);
-        let wait = next.map_or(250, |d| d.saturating_sub(now_ms())).clamp(1, 250);
         let flag = sh.wake.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut flag = sh.wake.1.wait_timeout_while(flag, Duration::from_millis(wait), |w| !*w).unwrap_or_else(|e| e.into_inner()).0;
+        let mut flag = match next {
+            // Nothing is due: sleep until a key, a request or a fail-open wakes this thread.
+            None => sh.wake.1.wait_while(flag, |w| !*w).unwrap_or_else(|e| e.into_inner()),
+            Some(due) => {
+                let wait = Duration::from_millis(due.saturating_sub(now_ms()).max(1));
+                sh.wake.1.wait_timeout_while(flag, wait, |w| !*w).unwrap_or_else(|e| e.into_inner()).0
+            }
+        };
         *flag = false;
     }
 }
@@ -174,6 +184,10 @@ fn start(test_suffix: Option<&str>) -> i32 {
         }
         previous(info);
     }));
+    // Lock, user-switch and sleep notices must be in place before any client can turn remapping on.
+    if let Err(e) = events::subscribe() {
+        return fail(&e);
+    }
     let name = match test_suffix {
         Some(s) => format!("{}-test-{s}", pipe::PIPE_NAME),
         None => pipe::PIPE_NAME.to_string(),
@@ -184,16 +198,9 @@ fn start(test_suffix: Option<&str>) -> i32 {
     let (w, g) = (sh.clone(), sh.clone());
     std::thread::spawn(move || worker(w));
     std::thread::spawn(move || watchdog(g));
-    match events::run_loop() {
-        Ok(()) => {
-            fail_open_all("stopped", "The keyboard service stopped.");
-            0
-        }
-        Err(e) => {
-            fail_open_all("stopped", "The keyboard service stopped.");
-            fail(&e)
-        }
-    }
+    events::pump();
+    fail_open_all("stopped", "The keyboard service stopped.");
+    0
 }
 
 fn fail(message: &str) -> i32 {

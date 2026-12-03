@@ -12,6 +12,17 @@ pub const LEASE_MS: u64 = 15_000;
 /// Delay between answering `restart` and the process exiting for the app to relaunch.
 pub const RESTART_DELAY_MS: u64 = 300;
 
+/// Whether a request moved the next deadline closer (or made the first one). The worker is
+/// asleep until the old deadline, so it has to be woken; a deadline that moved away needs
+/// nothing: the worker wakes at the old one and looks again.
+pub fn due_sooner(before: Option<u64>, after: Option<u64>) -> bool {
+    match (before, after) {
+        (Some(was), Some(now)) => now < was,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
 pub trait Host {
     /// Windows 10 22H2 is the floor; older builds get a message instead of a hook.
     fn preflight(&mut self) -> Result<(), String>;
@@ -315,6 +326,13 @@ impl<H: Host> Service<H> {
         }
         self.sync_layers();
         next
+    }
+
+    /// When the worker must next look at the service even if no key or request arrives: the
+    /// lease running out, or a pending restart. `None` means it can sleep until it is woken.
+    pub fn next_due(&self) -> Option<u64> {
+        let lease_end = self.lease.filter(|_| self.enabled).map(|t| t.saturating_add(LEASE_MS + 1));
+        [lease_end, self.restart_at].into_iter().flatten().min()
     }
 
     /// Serialized profile to write outside the service lock after a fail-open.

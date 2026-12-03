@@ -1,11 +1,11 @@
 //! WH_KEYBOARD_LL on a thread of its own, plus `SendInput` output.
 use super::{shared, Shared};
-use crate::guard::{now_ms, Beats};
+use crate::guard::{now_ms, Beats, InstallRequests};
 use crate::keymap::{all_usages, key_code, usage_from_event, KeyCode};
 use crate::service::{check_windows_build, Host, KeyAction};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,6 +26,8 @@ const WM_INSTALL: u32 = WM_APP + 1;
 const PUMP_TIMER_MS: u32 = 100;
 /// Windows gives an LL hook ~300 ms; wait for the service lock for less than that.
 const LOCK_WAIT: Duration = Duration::from_millis(150);
+/// How long an asker waits for Windows to start the hook.
+const INSTALL_WAIT: Duration = Duration::from_secs(2);
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -44,7 +46,7 @@ pub struct HookCtl {
     thread_id: u32,
     hhook: AtomicIsize,
     pub beats: Arc<Beats>,
-    reply: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
+    requests: InstallRequests,
 }
 
 impl HookCtl {
@@ -59,16 +61,23 @@ impl HookCtl {
     }
 
     fn install(&self) -> Result<(), String> {
+        // One asker at a time. Read under the turn, the hook is settled: none is recorded for a
+        // request whose asker gave up, so "there is a hook" always means one that was armed.
+        let turn = self.requests.turn();
         if self.hhook.load(SeqCst) != 0 {
             return Ok(());
         }
-        let (tx, rx) = mpsc::channel();
-        *self.reply.lock().unwrap() = Some(tx);
-        if unsafe { PostThreadMessageW(self.thread_id, WM_INSTALL, 0, 0) } == 0 {
+        let id = turn.open();
+        if unsafe { PostThreadMessageW(self.thread_id, WM_INSTALL, id, 0) } == 0 {
+            turn.give_up();
             return Err("The keyboard hook thread is gone.".into());
         }
-        rx.recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|_| Err("Windows did not start the keyboard hook in time.".into()))?;
+        match turn.wait(INSTALL_WAIT) {
+            Some(result) => result?,
+            // The request is closed: a hook Windows starts from here on is taken down by the
+            // hook thread and never recorded.
+            None => return Err("Windows did not start the keyboard hook in time.".into()),
+        }
         self.beats.arm(now_ms());
         Ok(())
     }
@@ -91,24 +100,53 @@ fn hook_thread(ready: mpsc::Sender<Arc<HookCtl>>, beats: Arc<Beats>) {
         thread_id: unsafe { GetCurrentThreadId() },
         hhook: AtomicIsize::new(0),
         beats: beats.clone(),
-        reply: Mutex::new(None),
+        requests: InstallRequests::default(),
     });
     let _ = ready.send(ctl.clone());
-    unsafe { SetTimer(std::ptr::null_mut(), 0, PUMP_TIMER_MS, None) };
+    // The pump timer shows the watchdog that this loop is alive. It runs only while a hook is
+    // installed, so a service with remapping off never wakes up.
+    let mut timer: usize = 0;
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         beats.pump.store(now_ms(), SeqCst);
         if msg.message == WM_INSTALL {
-            let result = unsafe {
+            let id = msg.wParam;
+            if !ctl.requests.wanted(id) {
+                continue; // The asker gave up waiting: install nothing.
+            }
+            let started = unsafe {
                 let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), GetModuleHandleW(std::ptr::null()), 0);
                 if h.is_null() {
                     Err(format!("Windows would not start the keyboard hook (error {}).", GetLastError()))
                 } else {
-                    ctl.hhook.store(h as isize, SeqCst);
-                    Ok(())
+                    if timer == 0 {
+                        timer = SetTimer(std::ptr::null_mut(), 0, PUMP_TIMER_MS, None);
+                    }
+                    if timer == 0 {
+                        // Without the timer the watchdog could not tell a live hook from a stuck one.
+                        let error = GetLastError();
+                        UnhookWindowsHookEx(h);
+                        Err(format!("Windows would not start the keyboard hook timer (error {error})."))
+                    } else {
+                        Ok(h)
+                    }
                 }
             };
-            if let Some(tx) = ctl.reply.lock().unwrap().take() {
-                let _ = tx.send(result);
+            let outcome = started.as_ref().map(|_| ()).map_err(String::clone);
+            let recorded = ctl.requests.finish(id, outcome, || {
+                if let Ok(h) = &started {
+                    ctl.hhook.store(*h as isize, SeqCst);
+                }
+            });
+            if !recorded {
+                // The asker gave up while Windows was starting the hook: nobody will arm or use it.
+                if let Ok(h) = started {
+                    unsafe { UnhookWindowsHookEx(h) };
+                }
+            }
+        } else if msg.message == WM_TIMER && timer != 0 && msg.wParam == timer {
+            if ctl.hhook.load(SeqCst) == 0 {
+                unsafe { KillTimer(std::ptr::null_mut(), timer) };
+                timer = 0;
             }
         } else {
             unsafe {
