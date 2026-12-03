@@ -11,12 +11,85 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
 const HELPER_BUNDLE: &str =
     "/Library/Application Support/com.ultimatekeyboards.app/Native/Ultimate Keyboards Remapper.app";
 const PERMISSION_REPORT_LIMIT: usize = 4096;
+
+/// A child that is stopped (if it still runs) and collected on every way out, so no early
+/// return leaves a finished process waiting to be collected.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The one child that may be waiting on the user. A newer one replaces it; whichever ends is
+/// collected by a thread that sleeps until then.
+struct WaitingChild(Mutex<Option<std::process::Child>>);
+
+impl WaitingChild {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Wait on `child` from now on. A previous child that still runs is stopped and collected.
+    fn replace(&'static self, child: std::process::Child) {
+        let pid = child.id();
+        {
+            let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut previous) = slot.replace(child) {
+                let _ = previous.kill();
+                let _ = previous.wait();
+            }
+        }
+        // Without a thread the child is collected by the next `replace` instead.
+        let _ = std::thread::Builder::new()
+            .name("waiting-child".into())
+            .spawn(move || self.collect(pid));
+    }
+
+    /// Sleep until the child `pid` ends, then collect it if it is still the one being waited on.
+    fn collect(&self, pid: u32) {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            // WNOWAIT leaves the ended child in place, so its pid cannot be handed to another
+            // process before the slot is checked under the lock; `replace` stops a child only
+            // while it holds that lock, so it can never signal a pid that was reused.
+            let waited = unsafe {
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            if waited == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Never a blocking wait under the lock: should the sleep above end early, the child
+        // stays in the slot and the next `replace` stops and collects it instead of waiting
+        // behind this thread.
+        let still_running = match slot.as_mut() {
+            Some(child) if child.id() == pid => matches!(child.try_wait(), Ok(None)),
+            _ => return,
+        };
+        if !still_running {
+            slot.take();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+/// The driver manager started by the last activation, while macOS still owes it an answer.
+static ACTIVATION: WaitingChild = WaitingChild::new();
 
 pub struct UnixSocketTransport;
 
@@ -314,15 +387,17 @@ fn fresh_bundle_permission(mode: PermissionMode) -> Result<PermissionReport, Str
     let files = PermissionFiles::create()?;
     // LaunchServices establishes the helper app as responsible for its own TCC request.
     // Directly spawning its executable would inherit this app/terminal's responsibility.
-    let mut child = std::process::Command::new("/usr/bin/open")
-        .args(permission_launch_arguments(&helper, &files, mode))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = Reaped(
+        std::process::Command::new("/usr/bin/open")
+            .args(permission_launch_arguments(&helper, &files, mode))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?,
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
             if !status.success() {
                 return Err(format!(
                     "Could not launch the helper's permission setup role: {status}"
@@ -331,8 +406,6 @@ fn fresh_bundle_permission(mode: PermissionMode) -> Result<PermissionReport, Str
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err("The helper permission check timed out. Reinstall the updated native components and try again.".into());
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -434,15 +507,16 @@ pub fn activate_driver() -> Result<String, String> {
     if !verified.status.success() {
         return Err("The virtual-keyboard manager's signature is invalid. Reinstall it from the bundled installer.".into());
     }
-    let mut child = std::process::Command::new(
+    let child = std::process::Command::new(
         manager.join("Contents/MacOS/Karabiner-VirtualHIDDevice-Manager"),
     )
     .arg("activate")
     .spawn()
     .map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    // The manager runs until macOS answers, which can be never (the approval is the user's to
+    // give). Asking again replaces the one still waiting, where every click used to add
+    // another process and another blocked thread.
+    ACTIVATION.replace(child);
     Ok("Driver activation requested. Follow macOS's driver-extension approval prompts, then refresh the service status.".into())
 }
 
@@ -537,6 +611,36 @@ mod tests {
             .any(|a| a.to_string_lossy().contains("Contents/MacOS")));
         drop(files);
         assert!(!directory.exists());
+    }
+
+    /// Whether the pid still exists: running, or ended and not yet collected.
+    fn exists(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    /// Every click on "activate driver" used to leave another manager process and another
+    /// blocked thread behind for as long as the approval stayed unanswered.
+    #[test]
+    fn a_newer_waiting_child_replaces_the_old_one_and_both_are_collected() {
+        static SLOT: WaitingChild = WaitingChild::new();
+        let slow = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let slow_pid = slow.id();
+        SLOT.replace(slow);
+        assert!(exists(slow_pid));
+        assert!(!SLOT.is_empty());
+
+        let quick = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let quick_pid = quick.id();
+        SLOT.replace(quick);
+        // Replaced: stopped and collected by the time `replace` returns, not left for 30 s.
+        assert!(!exists(slow_pid), "the replaced child is gone");
+        // Ended by itself: collected by the waiting thread without anyone asking.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !SLOT.is_empty() {
+            assert!(Instant::now() < deadline, "the finished child was never collected");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!exists(quick_pid), "the finished child was collected");
     }
 
     #[test]

@@ -70,6 +70,23 @@ pub fn set_config(enabled: bool, reverse: bool, speed: f64) {
     // Clamp to a sane band so a bad value can't make scrolling unusable.
     let clamped = speed.clamp(0.1, 20.0);
     CONFIG.speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    sync_tap();
+}
+
+/// Switch the installed tap on or off to match the master switch. Once started, the tap used
+/// to stay on for good: with the engine off, every scroll event (a trackpad sends over a
+/// hundred a second) still made a round trip through this process only to pass unchanged.
+fn sync_tap() {
+    // One at a time: two overlapping calls could otherwise apply their readings out of order
+    // and leave the tap in the older state.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let port = TAP_PORT.load(Ordering::Acquire);
+    if !port.is_null() {
+        // SAFETY: the port belongs to the tap, which lives as long as its thread: for the
+        // rest of the process.
+        unsafe { CGEventTapEnable(port, CONFIG.enabled.load(Ordering::Relaxed)) };
+    }
 }
 
 pub fn get_config() -> (bool, bool, f64) {
@@ -157,14 +174,10 @@ pub fn start() -> Result<(), String> {
                 |_proxy, ty, event| {
                     match ty {
                         // The system disables a tap whose callback stalled or
-                        // when the user input times out; switch it back on.
+                        // when the user input times out; switch it back on,
+                        // unless the engine itself is off (see `sync_tap`).
                         CGEventType::TapDisabledByTimeout
-                        | CGEventType::TapDisabledByUserInput => {
-                            let port = TAP_PORT.load(Ordering::Acquire);
-                            if !port.is_null() {
-                                unsafe { CGEventTapEnable(port, true) };
-                            }
-                        }
+                        | CGEventType::TapDisabledByUserInput => sync_tap(),
                         _ => transform(event),
                     }
                     None // keep the (possibly mutated-in-place) event
